@@ -230,6 +230,7 @@ Tive ──► Worker /api/webhook/{provider} ──► Cloudflare Queue ──�
 - The ingest code is unchanged. The consumer calls the same synchronous endpoint, which is already idempotent (payload hash, first write wins), so the queue's at-least-once redelivery is harmless.
 - The Worker only lets known keys through: `EDGE_KEY_HASHES` holds their SHA-256 hashes. It forwards the key inside the queue message (which stays in our Cloudflare account), so the API still applies each client's provider scope.
 - The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender's "Through the edge queue" scenario does exactly that.
+- The queue is never a single point of failure. If the Worker cannot put a delivery on the queue, it posts it straight to this API and returns the API's own answer, marked `x-ingest-path: direct` (queued deliveries are marked `queued`). Only when the queue and the API are both down does the sender get 503 + `Retry-After`. If the Worker itself is down, the runbook step is pointing the Tive webhook back at this API's URL.
 - Retries back off from 2 s to 5 min, honouring `Retry-After`. After 10 attempts (about 15 minutes) a message moves to `paxafe-ingest-dlq`, where it stays until replayed.
 - Limits: bodies up to 120 KB (a queue message holds 128 KB); `received_at` is when the API processed the delivery, the edge time is in the Worker's logs; the queue does not preserve order, so the movement check has the same out-of-order caveat as reprocessing.
 
@@ -239,7 +240,7 @@ Run it locally (it simulates the queue):
 cd edge && npm install
 cp .dev.vars.example .dev.vars   # allows pxf_local_dev_key
 npm run dev                      # http://localhost:8787, forwards to API_URL in wrangler.jsonc
-npm test                         # 15 tests: capture checks, ack/retry decisions, backoff
+npm test                         # 18 tests: capture checks, direct fallback, ack/retry decisions, backoff
 ```
 
 Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, set `API_URL` to the deployed API in `wrangler.jsonc`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.

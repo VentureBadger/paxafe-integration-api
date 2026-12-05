@@ -26,6 +26,14 @@ function log(level: "info" | "warn" | "error", msg: string, fields: Record<strin
   console.log(JSON.stringify({ level, msg, ...fields }));
 }
 
+function postToApi(env: Env, d: Pick<Delivery, "provider" | "body" | "apiKey" | "requestId">) {
+  return fetch(`${env.API_URL}/api/webhook/${d.provider}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": d.apiKey, "x-request-id": d.requestId },
+    body: d.body,
+  });
+}
+
 function reply(status: number, body: Record<string, unknown>, headers: Record<string, string> = {}) {
   return Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 }
@@ -60,14 +68,33 @@ export async function capture(req: Request, env: Env): Promise<Response> {
   try {
     await env.INGEST.send({ provider, body, apiKey: key, requestId, receivedAt: new Date().toISOString() });
   } catch (err) {
-    log("error", "enqueue failed", { request_id: requestId, error: String(err) });
-    return reply(503, { request_id: requestId, error: "service_unavailable", message: "Could not queue the delivery" }, {
-      "retry-after": "5",
-      "x-request-id": requestId,
-    });
+    log("warn", "enqueue failed, delivering directly", { request_id: requestId, provider, error: String(err) });
+    return deliverDirectly(env, { provider, body, apiKey: key, requestId });
   }
   log("info", "queued", { request_id: requestId, provider, bytes: body.length });
-  return reply(202, { request_id: requestId, status: "queued", provider }, { "x-request-id": requestId });
+  return reply(202, { request_id: requestId, status: "queued", provider }, { "x-request-id": requestId, "x-ingest-path": "queued" });
+}
+
+async function deliverDirectly(env: Env, d: Pick<Delivery, "provider" | "body" | "apiKey" | "requestId">): Promise<Response> {
+  try {
+    const res = await postToApi(env, d);
+    return new Response(res.body, {
+      status: res.status,
+      headers: {
+        "content-type": res.headers.get("content-type") ?? "application/json",
+        "cache-control": "no-store",
+        "x-request-id": d.requestId,
+        "x-ingest-path": "direct",
+        ...(res.headers.get("retry-after") ? { "retry-after": res.headers.get("retry-after")! } : {}),
+      },
+    });
+  } catch (err) {
+    log("error", "queue and API both unavailable", { request_id: d.requestId, provider: d.provider, error: String(err) });
+    return reply(503, { request_id: d.requestId, error: "service_unavailable", message: "Could not queue or deliver the delivery" }, {
+      "retry-after": "5",
+      "x-request-id": d.requestId,
+    });
+  }
 }
 
 export function isRetryable(status: number) {
@@ -84,11 +111,7 @@ export async function deliver(message: Message<Delivery>, env: Env): Promise<voi
   const fields = { request_id: d.requestId, provider: d.provider, attempts: message.attempts, received_at: d.receivedAt };
   let res: Response;
   try {
-    res = await fetch(`${env.API_URL}/api/webhook/${d.provider}`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-api-key": d.apiKey, "x-request-id": d.requestId },
-      body: d.body,
-    });
+    res = await postToApi(env, d);
   } catch (err) {
     log("warn", "api unreachable, will retry", { ...fields, error: String(err) });
     message.retry({ delaySeconds: retryDelay(message.attempts, null) });

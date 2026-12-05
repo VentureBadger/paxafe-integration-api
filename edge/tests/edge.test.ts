@@ -39,7 +39,30 @@ describe("capture", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("answers 503 when the queue refuses the message, so the sender retries", async () => {
+  it("marks a queued delivery", async () => {
+    const res = await capture(post({}), env().env);
+    expect(res.headers.get("x-ingest-path")).toBe("queued");
+  });
+
+  it("delivers directly to the API when the queue refuses the message", async () => {
+    const api = vi.fn(async () => Response.json({ status: "accepted" }, { status: 200 }));
+    vi.stubGlobal("fetch", api);
+    const { env: e } = env(vi.fn(async () => Promise.reject(new Error("queue down"))));
+    const res = await capture(post({ "x-request-id": "d1" }, '{"a":1}'), e);
+    expect([res.status, res.headers.get("x-ingest-path"), await res.json()]).toEqual([200, "direct", { status: "accepted" }]);
+    const [url, init] = api.mock.calls[0] as unknown as [string, RequestInit];
+    expect([url, init.body, (init.headers as Record<string, string>)["x-request-id"]]).toEqual(["http://api/api/webhook/tive", '{"a":1}', "d1"]);
+  });
+
+  it("passes the API's answer through unchanged, including a 422 or a 503 with Retry-After", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "service_unavailable" }, { status: 503, headers: { "retry-after": "5" } })));
+    const { env: e } = env(vi.fn(async () => Promise.reject(new Error("queue down"))));
+    const res = await capture(post({}), e);
+    expect([res.status, res.headers.get("retry-after"), res.headers.get("x-ingest-path")]).toEqual([503, "5", "direct"]);
+  });
+
+  it("answers 503 when both the queue and the API are down, so the sender retries", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
     const { env: e } = env(vi.fn(async () => Promise.reject(new Error("queue down"))));
     const res = await capture(post({}), e);
     expect([res.status, res.headers.get("retry-after")]).toEqual([503, "5"]);
