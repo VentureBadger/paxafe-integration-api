@@ -60,16 +60,11 @@ class AdapterResult:
 
 @dataclass(frozen=True)
 class ProviderAdapter:
-    """A pure function from one vendor delivery to PAXAFE records: no I/O, time only from ctx.now, never raises.
-
-    The one database lookup an adapter may need (hardware id by device name) is requested through identity_lookup
-    and its answer passed back in ctx.resolved_hardware_id.
-    """
+    """Pure: no I/O, time only from ctx.now, never raises."""
 
     slug: str
     provider: str
     device_type: str
     transform_version: str
-    description: str
     transform: Callable[[Any, AdapterContext], AdapterResult]
-    identity_lookup: Callable[[Any], str | None] | None = None
+    device_name_to_resolve: Callable[[Any], str | None] | None = None

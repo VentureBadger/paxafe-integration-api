@@ -1,6 +1,7 @@
 import os
 import re
 from functools import cache
+from typing import Any
 
 from psycopg import Connection
 from psycopg.rows import DictRow, dict_row
@@ -20,6 +21,16 @@ def connect_kwargs(url: str) -> dict:
         "sslmode": "disable" if LOCAL_HOST.search(url) else "require",
         "connect_timeout": 10,
     }
+
+
+def where(*conditions: tuple[str, Any]) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    for clause, value in conditions:
+        if value:
+            clauses.append(clause)
+            params += value if isinstance(value, tuple) else [value]
+    return " and ".join(clauses) or "true", params
 
 
 def connect(url: str) -> Conn:

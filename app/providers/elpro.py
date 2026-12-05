@@ -36,8 +36,6 @@ from .base import (
     ShipmentInfo,
 )
 
-# Illustrative format, not Elpro's real API: see README "Adapters behind one pipeline".
-
 PROVIDER = "Elpro"
 DEVICE_TYPE = "Passive"
 SERIAL_PATTERN = re.compile(r"[A-Z0-9]{6,24}")
@@ -151,7 +149,7 @@ def parse_row(
     path = f"series.values[{i}]"
     timestamp = series.start + i * series.interval_ms
     if not isinstance(row, list) or len(row) != series.width:
-        c.error("sensor", "INVALID_SERIES", path, f"Row {i} must have one value per channel; row dropped")
+        c.error("sensor", "INVALID_SERIES", path, "Each row must have one value per channel; row dropped")
         return None
     if not plausible_time(timestamp, now, path, "sensor", c):
         return None
@@ -277,6 +275,5 @@ elpro_adapter = ProviderAdapter(
     provider=PROVIDER,
     device_type=DEVICE_TYPE,
     transform_version="elpro@2",
-    description="Passive data loggers (illustrative format): one upload = a time series of readings",
     transform=transform_elpro,
 )

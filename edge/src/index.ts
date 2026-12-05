@@ -33,7 +33,9 @@ function log(level: "info" | "warn" | "error", msg: string, fields: Record<strin
   console.log(JSON.stringify({ level, msg, ...fields }));
 }
 
-function postToApi(env: Env, d: Pick<Delivery, "provider" | "body" | "apiKey" | "requestId">) {
+type Outbound = Omit<Delivery, "receivedAt">;
+
+function postToApi(env: Env, d: Outbound) {
   return fetch(`${env.API_URL}/api/webhook/${d.provider}`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-api-key": d.apiKey, "x-request-id": d.requestId },
@@ -98,19 +100,14 @@ export async function capture(req: Request, env: Env): Promise<Response> {
   return reply(202, { request_id: requestId, status: "queued", provider }, { "x-request-id": requestId, "x-ingest-path": "queued" });
 }
 
-async function deliverDirectly(env: Env, d: Pick<Delivery, "provider" | "body" | "apiKey" | "requestId">): Promise<Response> {
+async function deliverDirectly(env: Env, d: Outbound): Promise<Response> {
   try {
-    const res = await postToApi(env, d);
-    return new Response(res.body, {
-      status: res.status,
-      headers: {
-        "content-type": res.headers.get("content-type") ?? "application/json",
-        "cache-control": "no-store",
-        "x-request-id": d.requestId,
-        "x-ingest-path": "direct",
-        ...(res.headers.get("retry-after") ? { "retry-after": res.headers.get("retry-after")! } : {}),
-      },
-    });
+    const api = await postToApi(env, d);
+    const res = new Response(api.body, api);
+    res.headers.set("cache-control", "no-store");
+    res.headers.set("x-request-id", d.requestId);
+    res.headers.set("x-ingest-path", "direct");
+    return res;
   } catch (err) {
     log("error", "queue and API both unavailable", { request_id: d.requestId, provider: d.provider, error: String(err) });
     return reply(503, { request_id: d.requestId, error: "service_unavailable", message: "Could not queue or deliver the delivery" }, {
@@ -120,7 +117,7 @@ async function deliverDirectly(env: Env, d: Pick<Delivery, "provider" | "body" |
   }
 }
 
-export function isRetryable(status: number, outcome: Outcome | null) {
+function isRetryable(status: number, outcome: Outcome | null) {
   if (status === 207) return outcome?.results?.some((r) => r.retry) ?? false;
   return status >= 500 || [401, 403, 408, 429].includes(status);
 }

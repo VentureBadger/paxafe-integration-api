@@ -13,7 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from .auth import ApiClient, authenticate
-from .db import Conn, get_pool
+from .db import Conn, get_pool, where
 from .ingest import IngestContext, IngestStatus, http_status_for, ingest_payload, record_unparseable_body
 from .log import Level, error_fields, log
 from .migrate import schema_version
@@ -155,7 +155,7 @@ async def json_body(request: Request, _: Adapter) -> str:
     return body.decode("utf-8", errors="replace")
 
 
-def storable_text(text: str) -> bool:
+def jsonb_safe_text(text: str) -> bool:
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
@@ -163,21 +163,20 @@ def storable_text(text: str) -> bool:
     return "\0" not in text
 
 
-# Postgres jsonb cannot hold U+0000 or lone surrogates; deep nesting is refused to keep parsing cheap.
-def structure_problem(value: Any, depth: int = 0) -> str | None:
+def jsonb_problem(value: Any, depth: int = 0) -> str | None:
     if depth > MAX_JSON_DEPTH:
         return f"JSON is nested deeper than {MAX_JSON_DEPTH} levels"
     if isinstance(value, str):
-        return None if storable_text(value) else "Strings may not contain U+0000 or unpaired surrogates"
+        return None if jsonb_safe_text(value) else "Strings may not contain U+0000 or unpaired surrogates"
     if isinstance(value, dict):
         for key, child in value.items():
-            if not storable_text(key):
+            if not jsonb_safe_text(key):
                 return "Keys may not contain U+0000 or unpaired surrogates"
-            if found := structure_problem(child, depth + 1):
+            if found := jsonb_problem(child, depth + 1):
                 return found
     if isinstance(value, list):
         for child in value:
-            if found := structure_problem(child, depth + 1):
+            if found := jsonb_problem(child, depth + 1):
                 return found
     return None
 
@@ -198,7 +197,7 @@ def parse_body(body: str) -> tuple[Any, str | None]:
         value = json.loads(body, parse_constant=reject_constant, parse_float=finite_float)
     except (ValueError, RecursionError) as err:
         return None, f"Body is not valid JSON: {err}"
-    return value, structure_problem(value)
+    return value, jsonb_problem(value)
 
 
 @app.get("/", include_in_schema=False)
@@ -270,25 +269,18 @@ def list_events(
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict:
-    filters = ["provider = any(%s)"]
-    params: list[Any] = [client.allowed_providers]
-    for condition, value in (
+    filters, params = where(
         ("status = %s", status),
         ("device_imei = %s", device_imei),
         ("provider = %s", provider),
         ("request_id = %s", request_id),
-    ):
-        if value:
-            filters.append(condition)
-            params.append(value)
-    if cursor:
-        filters.append("(received_at, id) < (%s, %s)")
-        params += parse_cursor(cursor)
+        ("(received_at, id) < (%s, %s)", cursor and parse_cursor(cursor)),
+    )
     rows = conn.execute(
         "select id::text, received_at, received_at::text || '|' || id as cursor, request_id, provider, status, device_imei,"
         " device_name, shipment_id, reading_at, issues, duplicate_of::text, processing_ms from ingest_events"
-        f" where {' and '.join(filters)} order by received_at desc, id desc limit %s",
-        [*params, limit],
+        f" where provider = any(%s) and {filters} order by received_at desc, id desc limit %s",
+        [client.allowed_providers, *params, limit],
     ).fetchall()
     next_cursor = rows[-1]["cursor"] if len(rows) == limit else None
     return {"request_id": request.state.request_id, "events": rows, "next_cursor": next_cursor}
@@ -359,25 +351,20 @@ def list_readings(
 ) -> dict:
     if not (device_imei or device_id or shipment_id):
         raise ApiError(400, "invalid_parameter", "Filter by device_imei, device_id or shipment_id")
-    filters = ["provider = any(%s)"]
-    params: list[Any] = [client.allowed_providers]
-    for condition, value in (
+    filters, params = where(
         ("device_imei = %s", device_imei),
         ("device_id = %s", device_id),
         ("shipment_id = %s", shipment_id),
         ("provider = %s", provider),
         ("recorded_at >= %s", parse_time(start, "from")),
         ("recorded_at <= %s", parse_time(to, "to")),
-    ):
-        if value:
-            filters.append(condition)
-            params.append(value)
-    where = " and ".join(filters)
+    )
 
     def query(table: str) -> list[dict]:
         rows = conn.execute(
-            f"select px_payload, quality_flags from {table} where {where} order by recorded_at desc limit %s",
-            [*params, limit],
+            f"select px_payload, quality_flags from {table}"
+            f" where provider = any(%s) and {filters} order by recorded_at desc limit %s",
+            [client.allowed_providers, *params, limit],
         ).fetchall()
         return [r["px_payload"] | {"_quality_flags": r["quality_flags"]} for r in rows]
 

@@ -336,7 +336,6 @@ tive_adapter = ProviderAdapter(
     provider=PROVIDER,
     device_type=DEVICE_TYPE,
     transform_version="tive@2",
-    description="Tive real-time trackers: one reading (sensor + location) per webhook",
     transform=transform_tive,
-    identity_lookup=device_name_needing_imei_lookup,
+    device_name_to_resolve=device_name_needing_imei_lookup,
 )

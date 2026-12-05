@@ -52,8 +52,8 @@ curl -X POST localhost:3100/api/webhook/tive \
 ### Tests
 
 ```bash
-uv run pytest tests/unit   # 193 tests, no database needed
-uv run pytest              # 259 tests: unit + integration against the paxafe_test database
+uv run pytest tests/unit   # 194 tests, no database needed
+uv run pytest              # 260 tests: unit + integration against the paxafe_test database
 uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
 
@@ -287,6 +287,20 @@ One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is com
 | `devices` | Keyed by `(provider, device_imei)`; the column holds an IMEI or a logger serial. Only a newer reading can rename a device. |
 | `shipments` | Merged with `COALESCE`, so a sparse payload can't erase known fields |
 | `api_clients` | SHA-256 hash of each key, `allowed_providers`, revocation, `last_used_at` (written at most once a minute) |
+
+Every query has an index, checked with `EXPLAIN`:
+
+| Query | Index |
+|---|---|
+| Key lookup | `api_clients.key_hash` (unique) |
+| Exact-replay check | partial `(provider, payload_sha256)` over accepted and partial events |
+| Device by name | `devices (provider, device_name)` |
+| Movement check, existing-reading check, readings by IMEI | reading primary key `(device_imei, recorded_at, provider)` |
+| Readings by device name or shipment | `(device_id, recorded_at desc)`, partial `(shipment_id, recorded_at desc)` |
+| Ingestion log, newest first | `(received_at desc, id desc)`; by status `(status, received_at desc, id desc)` over every status except `accepted`, which is most rows and reads fine from the first index; by device `(device_imei, received_at desc)`; by request id |
+| Reprocessing pages, orphan count | `(provider, received_at, id)`; readings `(event_id)` |
+
+Event ids are UUIDv7, so new rows append to the end of the primary-key index instead of landing on random pages. Unindexed on purpose: `duplicate_of` and `api_client_id` (their targets are never deleted) and the readings' foreign keys to `devices` and `shipments` (never deleted either).
 
 At scale, the reading and event tables would be range-partitioned by month with a retention policy. At 5,000 devices reporting every 10 minutes, measured row sizes (about 4.5 KB per delivery with indexes) give roughly 3 GB a day across the event and reading tables.
 

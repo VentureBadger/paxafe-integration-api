@@ -7,7 +7,6 @@ from .numbers import Number, coerce_number, fmt
 from .types import Issue, IssueCode, Json, Scope
 
 # Firmware reports a missing or faulty probe as int16 min/max, sometimes scaled by 1/10 or 1/100.
-# They get their own issue code: "no reading" is a different fact from "implausible reading".
 SENSOR_SENTINELS = {-32768, -32767, 32767, -3276.8, -3276.7, 3276.7, -327.68, -327.67, 327.67}
 
 

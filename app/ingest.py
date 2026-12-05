@@ -1,5 +1,6 @@
 import hashlib
 import json
+import secrets
 import time
 import uuid
 from collections import defaultdict
@@ -60,6 +61,11 @@ class IngestResponse:
         if self.duplicate_of:
             body["duplicate_of"] = self.duplicate_of
         return body | {"readings": self.readings, "issues": [i.to_dict() for i in self.issues]}
+
+
+def uuid7() -> uuid.UUID:
+    ms = time.time_ns() // 1_000_000
+    return uuid.UUID(int=(ms << 80) | (0x7 << 76) | (secrets.randbits(12) << 64) | (0b10 << 62) | secrets.randbits(62))
 
 
 def now_ms() -> int:
@@ -169,38 +175,6 @@ def movement_issues(conn: Conn, provider: str, hardware_id: str, readings: list[
 
 KEY_COLUMNS = ("device_imei", "recorded_at", "provider")
 
-SENSOR_COLUMNS = {
-    "device_imei": "text",
-    "recorded_at": "timestamptz",
-    "provider": "text",
-    "event_id": "uuid",
-    "device_id": "text",
-    "device_type": "text",
-    "temperature_c": "numeric",
-    "probe_temperature_c": "numeric",
-    "humidity_pct": "numeric",
-    "light_lux": "numeric",
-    "accel_x": "numeric",
-    "accel_y": "numeric",
-    "accel_z": "numeric",
-    "accel_magnitude": "numeric",
-    "box_open": "boolean",
-    "shipment_id": "text",
-    "quality_flags": "text[]",
-    "extras": "jsonb",
-    "transform_version": "text",
-    "px_payload": "jsonb",
-}
-
-LOCATION_COLUMNS = {
-    "device_imei": "text", "recorded_at": "timestamptz", "provider": "text", "event_id": "uuid", "device_id": "text",
-    "device_type": "text", "latitude": "float8", "longitude": "float8", "altitude_m": "numeric",
-    "location_accuracy_m": "integer", "location_accuracy_category": "text", "location_source": "text", "street": "text",
-    "locality": "text", "state": "text", "country": "text", "postal_code": "text", "full_address": "text",
-    "battery_level": "smallint", "cellular_dbm": "numeric", "wifi_access_points": "integer", "shipment_id": "text",
-    "quality_flags": "text[]", "transform_version": "text", "px_payload": "jsonb",
-}  # fmt: skip
-
 
 def sensor_row(s: PxSensor, r: NormalizedReading) -> Json:
     accel: Json = dict(s["accelerometer"] or {})
@@ -248,26 +222,22 @@ class PendingWrite:
     row: Json
 
 
-def write_readings(
-    conn: Conn, table: str, columns: dict[str, str], writes: list[PendingWrite], event_id: str
-) -> dict[int, WriteOutcome]:
-    """One statement for all rows. First write wins: a row is only updated by the event that inserted it (reprocessing)."""
+def write_readings(conn: Conn, table: str, writes: list[PendingWrite], event_id: str) -> dict[int, WriteOutcome]:
     outcomes: dict[int, WriteOutcome] = {}
     if not writes:
         return outcomes
 
-    names = list(columns)
+    names = list(writes[0].row)
     mutable = [n for n in names if n not in KEY_COLUMNS and n != "event_id"]
     column_list = ", ".join(names)
-    definition = ", ".join(f"{n} {columns[n]}" for n in names)
     assignments = ", ".join(f"{n} = excluded.{n}" for n in mutable)
     current = ", ".join(f"{table}.{n}" for n in mutable)
     incoming = ", ".join(f"excluded.{n}" for n in mutable)
 
-    # xmax = 0 is true only for rows this statement inserted.
+    # First write wins: only the event that inserted a row may update it (reprocessing). xmax = 0 marks new rows.
     written = conn.execute(
         f"insert into {table} ({column_list})"
-        f" select {column_list} from jsonb_to_recordset(%s) as r({definition})"
+        f" select {column_list} from jsonb_populate_recordset(null::{table}, %s)"
         f" on conflict (device_imei, recorded_at, provider) do update set {assignments}"
         f" where {table}.event_id = excluded.event_id and ({current}) is distinct from ({incoming})"
         " returning recorded_at, (xmax = 0) as inserted",
@@ -386,8 +356,8 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
         for r in result.readings
         if r.location
     ]
-    sensor_outcomes = write_readings(conn, "sensor_readings", SENSOR_COLUMNS, sensor_writes, event_id)
-    location_outcomes = write_readings(conn, "location_readings", LOCATION_COLUMNS, location_writes, event_id)
+    sensor_outcomes = write_readings(conn, "sensor_readings", sensor_writes, event_id)
+    location_outcomes = write_readings(conn, "location_readings", location_writes, event_id)
 
     readings: list[Json] = []
     scope: Scope
@@ -422,7 +392,7 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
 
 
 def unique_hardware_id_for_name(conn: Conn, adapter: ProviderAdapter, raw: Any) -> str | None:
-    name = adapter.identity_lookup(raw) if adapter.identity_lookup else None
+    name = adapter.device_name_to_resolve(raw) if adapter.device_name_to_resolve else None
     if not name:
         return None
     matches = conn.execute(
@@ -468,10 +438,14 @@ def is_data_error(err: Exception) -> bool:
     return code.startswith("22") or code == "23514"
 
 
+def lock_identical_deliveries(conn: Conn, provider: str, digest: str) -> None:
+    conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"{provider}:{digest}"])
+
+
 def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestContext) -> IngestResponse:
     started = time.monotonic()
     digest = payload_hash(raw)
-    event_id = str(uuid.uuid4())
+    event_id = str(uuid7())
     response = IngestResponse(ctx.request_id, event_id, adapter.provider, "rejected")
     identity = {
         "id": event_id,
@@ -487,8 +461,7 @@ def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestCo
     try:
         with conn.transaction():
             set_timeouts(conn)
-            # Identical deliveries racing each other queue here, so exactly one of them is processed.
-            conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"{adapter.provider}:{digest}"])
+            lock_identical_deliveries(conn, adapter.provider, digest)
             prior = conn.execute(
                 "select id::text from ingest_events where provider = %s and payload_sha256 = %s"
                 " and status in ('accepted', 'partial') order by received_at limit 1",
@@ -520,7 +493,7 @@ def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestCo
 
 
 def record_unparseable_body(conn: Conn, provider: str, body: str, ctx: IngestContext, message: str) -> str:
-    event_id = str(uuid.uuid4())
+    event_id = str(uuid7())
     issue = Issue("INVALID_PAYLOAD", "error", "payload", "$", message)
     insert_event(
         conn,
