@@ -1,0 +1,3 @@
+# sha256 hex of each API key allowed through the edge, comma-separated.
+# This one is pxf_local_dev_key: printf %s pxf_local_dev_key | sha256sum
+EDGE_KEY_HASHES=0342efb9758f3bdd8efe7d1f18af45ae176a6900e2759d294da1031f83b6a3ee

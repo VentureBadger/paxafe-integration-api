@@ -31,6 +31,22 @@ jobs:
       - name: requirements.txt matches uv.lock
         run: uv export --no-dev --no-hashes --no-emit-project -q -o /tmp/req.txt && diff /tmp/req.txt requirements.txt
 
+  edge:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: edge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: edge/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   migrate-production:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

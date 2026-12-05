@@ -171,6 +171,9 @@ class TestReads:
         events = get(api, "/api/events").json()["events"]
         assert len(events) == 2
         assert len(get(api, "/api/events?status=rejected").json()["events"]) == 1
+        post(api, sample("GPS Location Shipment"), headers={"x-request-id": "edge-123"})
+        [found] = get(api, "/api/events?request_id=edge-123").json()["events"]
+        assert (found["request_id"], found["status"]) == ("edge-123", "accepted")
 
         accepted = next(e for e in events if e["status"] == "accepted")
         detail = get(api, f"/api/events/{accepted['id']}").json()

@@ -47,12 +47,13 @@ curl -X POST localhost:3100/api/webhook/tive \
 | `app/reprocess.py`, `app/migrate.py` | Replaying stored payloads; the migration runner |
 | `app/cli.py` | `uv run paxafe migrate \| apikey-create \| apikey-revoke \| reprocess` |
 | `api/index.py` | Vercel entry point |
+| `edge/` | Optional Cloudflare Worker + Queue in front of the webhook (TypeScript), see Design decisions |
 
 ### Tests
 
 ```bash
-uv run pytest tests/unit   # 184 tests, no database needed
-uv run pytest              # 240 tests: unit + integration against the paxafe_test database
+uv run pytest tests/unit   # 193 tests, no database needed
+uv run pytest              # 257 tests: unit + integration against the paxafe_test database
 uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
 
@@ -77,7 +78,7 @@ Every endpoint except `/api/health` requires `X-API-Key` (or `Authorization: Bea
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/api/webhook/{provider}` | One delivery, or an array of up to 100. Providers: `tive`, `elpro`. |
-| `GET` | `/api/events?status=&provider=&device_imei=&limit=&cursor=` | Ingestion log, newest first. Pass `next_cursor` to get the next page. |
+| `GET` | `/api/events?status=&provider=&device_imei=&request_id=&limit=&cursor=` | Ingestion log, newest first. Pass `next_cursor` to get the next page. |
 | `GET` | `/api/events/{id}` | One delivery with its raw payload, issues and the records it produced |
 | `GET` | `/api/readings?device_imei=\|device_id=\|shipment_id=&provider=&from=&to=&limit=` | Stored PAXAFE records. One of the three filters is required. |
 | `GET` | `/api/health` | Liveness and database readiness |
@@ -213,7 +214,35 @@ The webhook transforms and commits before it responds, so the sender gets an exa
 
 Foreign keys on the reading tables are deferred. The event, device and shipment rows are therefore written last, so their row locks are held for milliseconds instead of the whole transaction.
 
-At higher volume, I'd have the webhook insert the raw event and enqueue it in the same transaction (Supabase Queues / pgmq), then return 202 with the event id. A worker would then run the same `ingest_payload`. That changes the response contract from a result to "accepted for processing", so I kept it synchronous here.
+The weakness is that capture depends on Postgres: if the transaction fails or the database is down, nothing is stored and the sender has to retry. For high volume there is a second front door, `edge/`, described next. The synchronous endpoint stays the default because it gives an exact answer.
+
+### Edge queue (Cloudflare Workers + Queues)
+
+`edge/` is a small TypeScript Worker that puts a durable queue in front of this API:
+
+```
+Tive ──► Worker /api/webhook/{provider} ──► Cloudflare Queue ──► consumer ──► POST /api/webhook/{provider} (this API)
+          key, size and type checks,           retries, then a        2xx and 4xx: ack (final answer)
+          202 + request id                     dead-letter queue      5xx, 408, 429, network: retry with backoff
+```
+
+- Capture no longer depends on the database. The Worker accepts the delivery once the queue has it, so a database outage or a slow transaction delays processing instead of losing data. Locally: with the API stopped, deliveries still get 202, and they are stored as soon as it is back.
+- The ingest code is unchanged. The consumer calls the same synchronous endpoint, which is already idempotent (payload hash, first write wins), so the queue's at-least-once redelivery is harmless.
+- The Worker only lets known keys through: `EDGE_KEY_HASHES` holds their SHA-256 hashes. It forwards the key inside the queue message (which stays in our Cloudflare account), so the API still applies each client's provider scope.
+- The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender's "Through the edge queue" scenario does exactly that.
+- Retries back off from 2 s to 5 min, honouring `Retry-After`. After 10 attempts (about 15 minutes) a message moves to `paxafe-ingest-dlq`, where it stays until replayed.
+- Limits: bodies up to 120 KB (a queue message holds 128 KB); `received_at` is when the API processed the delivery, the edge time is in the Worker's logs; the queue does not preserve order, so the movement check has the same out-of-order caveat as reprocessing.
+
+Run it locally (it simulates the queue):
+
+```bash
+cd edge && npm install
+cp .dev.vars.example .dev.vars   # allows pxf_local_dev_key
+npm run dev                      # http://localhost:8787, forwards to API_URL in wrangler.jsonc
+npm test                         # 15 tests: capture checks, ack/retry decisions, backoff
+```
+
+Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, set `API_URL` to the deployed API in `wrangler.jsonc`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
 
 ### Accept what we can, report everything, never lose data
 
@@ -320,7 +349,7 @@ RLS is on with no policies, and a second migration revokes every grant Supabase 
 
 ## What I'd add next
 
-- The queue described above, with a dead-letter view on `status = 'rejected'`.
+- A deployed dead-letter replay: today messages in `paxafe-ingest-dlq` wait for a manual replay.
 - HMAC signature verification if Tive can sign deliveries, and per-client rate limiting.
 - Per-provider data-quality reporting from `ingest_events.issues`: the feedback you take to a vendor.
 - For logger re-uploads, `on conflict do nothing` on the live path (the reprocess path still needs `do update`): today every repeated row is locked and re-checked. Large uploads could also return outcome counts instead of every record.

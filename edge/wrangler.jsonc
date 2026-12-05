@@ -1,0 +1,19 @@
+{
+  "name": "paxafe-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "vars": { "API_URL": "http://localhost:3100" },
+  "queues": {
+    "producers": [{ "binding": "INGEST", "queue": "paxafe-ingest" }],
+    "consumers": [
+      {
+        "queue": "paxafe-ingest",
+        "max_batch_size": 25,
+        "max_batch_timeout": 1,
+        "max_retries": 10,
+        "dead_letter_queue": "paxafe-ingest-dlq"
+      }
+    ]
+  },
+  "observability": { "enabled": true }
+}

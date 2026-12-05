@@ -266,12 +266,18 @@ def list_events(
     status: IngestStatus | None = None,
     provider: str | None = None,
     device_imei: str | None = None,
+    request_id: str | None = None,
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict:
     filters = ["provider = any(%s)"]
     params: list[Any] = [client.allowed_providers]
-    for condition, value in (("status = %s", status), ("device_imei = %s", device_imei), ("provider = %s", provider)):
+    for condition, value in (
+        ("status = %s", status),
+        ("device_imei = %s", device_imei),
+        ("provider = %s", provider),
+        ("request_id = %s", request_id),
+    ):
         if value:
             filters.append(condition)
             params.append(value)
