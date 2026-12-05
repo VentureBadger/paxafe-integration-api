@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { parseFormattedAddress } from "@/lib/transform/address";
 
 describe("parseFormattedAddress", () => {
-  it("splits a full US street address", () => {
+  it("splits a full US address but leaves street null, as the PAXAFE example does", () => {
     expect(parseFormattedAddress("114 Hunts Point Market, Bronx, NY 10474, USA")).toEqual({
-      street: "114 Hunts Point Market",
+      street: null,
       locality: "Bronx",
       state: "NY",
       postal_code: "10474",
@@ -25,7 +25,7 @@ describe("parseFormattedAddress", () => {
 
   it("handles ZIP+4 and multi-part streets", () => {
     expect(parseFormattedAddress("Suite 200, 1 Main St, Austin, TX 78701-1234, USA")).toMatchObject({
-      street: "Suite 200, 1 Main St",
+      street: null,
       locality: "Austin",
       state: "TX",
       postal_code: "78701-1234",
@@ -56,6 +56,14 @@ describe("parseFormattedAddress", () => {
 
   it("does not mistake a short city name for a state", () => {
     expect(parseFormattedAddress("Rio, Brazil")).toMatchObject({ locality: "Rio", state: null });
+  });
+
+  it.each([
+    ["Bronx, New York 10474, USA", { locality: null, state: null, postal_code: null, country: "USA" }],
+    ["Bronx, NY 10474", { locality: "Bronx", state: "NY", postal_code: "10474", country: null }],
+    ["Mexico City, CDMX, Mexico", { locality: null, state: null, country: "Mexico" }],
+  ])("leaves parts it cannot classify null instead of guessing: %s", (input, expected) => {
+    expect(parseFormattedAddress(input)).toMatchObject({ street: null, ...expected });
   });
 
   it("keeps an unsplittable single token only as full_address", () => {

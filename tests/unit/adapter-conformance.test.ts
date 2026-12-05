@@ -1,15 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { enforceContract } from "@/lib/ingest";
 import { ADAPTERS } from "@/lib/providers";
-import { validateContract } from "@/lib/transform/contract";
+import { contractErrors } from "@/lib/transform/contract";
 import { PX_PROVIDERS } from "@/lib/transform/types";
 import { elproUpload } from "../fixtures/elpro";
 import samples from "../fixtures/sample-tive-payloads.json";
 
-/**
- * Every adapter must pass this suite. Onboarding a provider = implement the
- * adapter, register it, and add its fixtures here.
- */
 const FIXTURES: Record<string, unknown[]> = {
   tive: samples.payloads.map((p) => p.payload),
   elpro: [
@@ -20,7 +16,6 @@ const FIXTURES: Record<string, unknown[]> = {
   ],
 };
 
-// Junk every adapter must survive without throwing.
 const JUNK: unknown[] = [
   null, undefined, 0, "", "x", true, [], {}, [{}], { a: { b: { c: [] } } },
   { DeviceId: {}, DeviceName: [], EntryTimeEpoch: "NaN", Location: "here" },
@@ -45,7 +40,7 @@ describe.each(ADAPTERS.map((a) => [a.slug, a] as const))("adapter %s", (slug, ad
       for (const r of result.readings) {
         for (const [kind, rec] of [["sensor", r.sensor], ["location", r.location]] as const) {
           if (!rec) continue;
-          expect(validateContract(kind, rec).errors).toEqual([]);
+          expect(contractErrors(kind, rec)).toEqual([]);
           expect(rec.provider).toBe(adapter.provider);
           expect(rec.type).toBe(adapter.deviceType);
           expect(rec.timestamp).toBe(r.timestamp);

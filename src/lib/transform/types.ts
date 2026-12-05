@@ -1,17 +1,6 @@
-/**
- * Output contract types, mirroring src/contracts/px-*.json.
- * The JSON schemas remain the source of truth: every record is validated
- * against them at runtime (see contract.ts) before it is persisted.
- */
-
-/** Enumerations from px-sensor-schema.json / px-location-schema.json. */
 export const PX_PROVIDERS = ["Paxafe", "Tive", "TagnTrac", "Others", "Elpro", "kn", "peli", "tempmate"] as const;
 export type PxProvider = (typeof PX_PROVIDERS)[number];
 export type PxDeviceType = "Passive" | "Active" | "ELD" | "AIS" | "ADS";
-
-/** Tive constants (kept here for the Tive transform). */
-export const PROVIDER = "Tive" as const;
-export const DEVICE_TYPE = "Active" as const;
 
 export interface PxAccelerometer {
   x: number | null;
@@ -65,13 +54,7 @@ export interface PxLocation {
   wifi_access_points: number | null;
 }
 
-/**
- * Issues are reported, never thrown. "scope" says what an error invalidates:
- *   payload  -> nothing can be stored (event is rejected, raw payload kept for audit)
- *   sensor   -> the sensor record is dropped
- *   location -> the location record is dropped
- * Warnings never drop a record; they describe a correction or a suspicious value.
- */
+// An error drops what its scope covers (the whole delivery, or one record); a warning drops nothing.
 export type IssueSeverity = "error" | "warning";
 export type IssueScope = "payload" | "sensor" | "location";
 
@@ -104,6 +87,7 @@ export type IssueCode =
   | "IMPLAUSIBLE_MOVEMENT"
   | "READING_ALREADY_EXISTS"
   | "CONTRACT_VIOLATION"
+  | "UNSTORABLE_VALUE"
   | "INVALID_SERIES"
   | "UNKNOWN_CHANNEL";
 
@@ -114,8 +98,13 @@ export interface Issue {
   field: string;
   message: string;
   value?: unknown;
-  /** For providers that send several readings per delivery: which one this is about. */
   reading_index?: number;
+}
+
+export interface ShipmentEndpoint {
+  latitude: number | null;
+  longitude: number | null;
+  address: string | null;
 }
 
 export interface ShipmentInfo {
@@ -123,33 +112,6 @@ export interface ShipmentInfo {
   public_shipment_id: string | null;
   description: string | null;
   carrier: string | null;
-  ship_from: { latitude: number | null; longitude: number | null; address: string | null } | null;
-  ship_to: { latitude: number | null; longitude: number | null; address: string | null } | null;
-}
-
-/** Data we keep that has no slot in the PAXAFE contract, but is worth persisting. */
-export interface ReadingMeta {
-  device_name: string | null;
-  device_imei: string | null;
-  imei_resolved_from_registry: boolean;
-  entity_name: string | null;
-  account_id: number | null;
-  timestamp_ms: number | null;
-  probe_temperature: number | null;
-  battery_estimation: string | null;
-  battery_is_charging: boolean | null;
-  cellular_signal_strength: string | null;
-  geolocation_source_name: string | null;
-  cell_tower_count: number | null;
-  shipment: ShipmentInfo | null;
-}
-
-export type TransformStatus = "accepted" | "partial" | "rejected";
-
-export interface TransformResult {
-  status: TransformStatus;
-  sensor: PxSensor | null;
-  location: PxLocation | null;
-  issues: Issue[];
-  meta: ReadingMeta;
+  ship_from: ShipmentEndpoint | null;
+  ship_to: ShipmentEndpoint | null;
 }

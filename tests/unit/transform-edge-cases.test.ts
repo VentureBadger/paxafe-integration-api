@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { accuracyCategory, deviceNameNeedingImeiLookup, transformTive } from "@/lib/transform/tive";
+import { deviceNameNeedingImeiLookup, transformTive } from "@/lib/providers/tive";
+import { accuracyCategory } from "@/lib/transform/common";
 
 const NOW = Date.UTC(2026, 0, 1);
 
-/** A valid baseline payload; each test overrides one thing. */
 function base(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     DeviceId: "863257063350583",
@@ -14,12 +14,16 @@ function base(overrides: Record<string, unknown> = {}): Record<string, unknown> 
     ...overrides,
   };
 }
-const run = (overrides: Record<string, unknown> = {}) => transformTive(base(overrides), { now: NOW });
-const codeList = (r: ReturnType<typeof transformTive>) => r.issues.map((i) => i.code);
+const tive = (raw: unknown, resolvedHardwareId: string | null = null) => {
+  const r = transformTive(raw, { now: NOW, resolvedHardwareId });
+  return { ...r, sensor: r.readings[0]?.sensor ?? null, location: r.readings[0]?.location ?? null };
+};
+const run = (overrides: Record<string, unknown> = {}) => tive(base(overrides));
+const codeList = (r: ReturnType<typeof tive>) => r.issues.map((i) => i.code);
 
 describe("payload-level validation", () => {
   it.each([[null], [[]], ["string"], [42]])("rejects a non-object payload: %j", (raw) => {
-    const r = transformTive(raw, { now: NOW });
+    const r = tive(raw);
     expect(r.status).toBe("rejected");
     expect(codeList(r)).toEqual(["INVALID_PAYLOAD"]);
   });
@@ -35,7 +39,7 @@ describe("payload-level validation", () => {
   });
 
   it("does not let a resolved IMEI override a malformed DeviceId", () => {
-    const r = transformTive(base({ DeviceId: "123" }), { now: NOW, resolvedImei: "863257063350583" });
+    const r = tive(base({ DeviceId: "123" }), "863257063350583");
     expect(r.status).toBe("rejected");
   });
 
@@ -244,11 +248,52 @@ describe("location", () => {
   });
 });
 
+describe("values the database could not store", () => {
+  it.each([
+    [{ Accelerometer: { X: 1500, Y: 0, Z: 1, G: 1 } }, "VALUE_OUT_OF_RANGE"],
+    [{ Accelerometer: { X: -32768, Y: 0, Z: 1, G: 1 } }, "SENSOR_SENTINEL_VALUE"],
+    [{ Accelerometer: { X: 0, Y: 0, Z: 1, G: 5000 } }, "VALUE_OUT_OF_RANGE"],
+    [{ Light: { Lux: 1e10 } }, "VALUE_OUT_OF_RANGE"],
+    [{ Light: { Lux: 32767 } }, "SENSOR_SENTINEL_VALUE"],
+    [{ Light: { Lux: "1e400" } }, "INVALID_TYPE"],
+    [{ Humidity: { Percentage: 327.67 } }, "SENSOR_SENTINEL_VALUE"],
+  ])("nulls %j with %s instead of storing it", (override, code) => {
+    const r = run(override);
+    expect(r.status).toBe("accepted");
+    expect(codeList(r)).toContain(code);
+  });
+
+  it.each([
+    [{ Location: { Latitude: 1, Longitude: 1, Accuracy: { Meters: 3e9 } } }, "location_accuracy"],
+    [{ Location: { Latitude: 1, Longitude: 1, WifiAccessPointUsedCount: 1e12 } }, "wifi_access_points"],
+  ])("nulls an impossible location field %j", (override, field) => {
+    const r = run(override);
+    expect(r.location?.[field as "location_accuracy"]).toBeNull();
+    expect(codeList(r)).toContain("VALUE_OUT_OF_RANGE");
+  });
+
+  it("keeps a strong but real cellular signal", () => {
+    expect(run({ Cellular: { Dbm: -45 } }).location?.cellular_dbm).toBe(-45);
+  });
+});
+
+describe("EntryTimeUtc", () => {
+  it("ignores a time without an offset instead of reading it in the server's timezone", () => {
+    const r = run({ EntryTimeEpoch: undefined, EntryTimeUtc: "2025-02-10T19:27:26" });
+    expect(r.status).toBe("rejected");
+    expect(codeList(r)).toEqual(["INVALID_TIMESTAMP", "MISSING_TIMESTAMP"]);
+  });
+
+  it("rejects an impossible calendar date", () => {
+    expect(run({ EntryTimeEpoch: undefined, EntryTimeUtc: "2025-02-30T08:00:00Z" }).status).toBe("rejected");
+  });
+});
+
 describe("shipment", () => {
   it("prefers top-level ShipmentId and falls back to Shipment.Id", () => {
-    expect(run({ ShipmentId: "S-1", Shipment: { Id: "S-2" } }).meta.shipment?.shipment_id).toBe("S-1");
-    expect(run({ Shipment: { Id: "S-2" } }).meta.shipment?.shipment_id).toBe("S-2");
-    expect(run({ Shipment: null }).meta.shipment).toBeNull();
+    expect(run({ ShipmentId: "S-1", Shipment: { Id: "S-2" } }).shipment?.shipment_id).toBe("S-1");
+    expect(run({ Shipment: { Id: "S-2" } }).shipment?.shipment_id).toBe("S-2");
+    expect(run({ Shipment: null }).shipment).toBeNull();
   });
 
   it("warns when Shipment.DeviceId names a different tracker", () => {

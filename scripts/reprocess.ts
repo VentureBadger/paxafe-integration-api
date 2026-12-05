@@ -1,13 +1,5 @@
-/**
- * Re-derive PAXAFE records from stored raw payloads with the current adapters.
- *
- *   npm run reprocess -- --dry-run                    # what would change, across all providers
- *   npm run reprocess -- --provider Tive --stale      # only events from an older transform version
- *   npm run reprocess -- --since 2026-12-01 --until 2026-12-05
- *   npm run reprocess -- --event <uuid> --event <uuid>
- */
 import { parseArgs } from "node:util";
-import postgres from "postgres";
+import { connect } from "../src/lib/db/client";
 import { reprocessEvents } from "../src/lib/reprocess";
 
 const { values } = parseArgs({
@@ -22,13 +14,11 @@ const { values } = parseArgs({
   },
 });
 
-const url = process.env.DATABASE_URL;
-if (!url) {
+if (!process.env.DATABASE_URL) {
   console.error("Set DATABASE_URL");
   process.exit(1);
 }
-const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
-const sql = postgres(url, { max: 1, prepare: false, ssl: local ? false : "require", onnotice: () => {} });
+const sql = connect(process.env.DATABASE_URL, { max: 1 });
 
 reprocessEvents(sql, {
   provider: values.provider,

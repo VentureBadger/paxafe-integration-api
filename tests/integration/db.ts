@@ -9,7 +9,6 @@ export function connect() {
   return postgres(TEST_DATABASE_URL, { max: 5, prepare: false, onnotice: () => {} });
 }
 
-/** Rebuild the schema from the real migration files, so tests exercise exactly what is deployed. */
 export async function resetDatabase(sql: postgres.Sql) {
   await sql.unsafe("drop schema if exists public cascade; create schema public;");
   const dir = join(process.cwd(), "supabase", "migrations");

@@ -2,20 +2,22 @@ import { randomUUID } from "node:crypto";
 import { authenticate, type ApiClient } from "./auth";
 import { getSql, type Sql } from "./db/client";
 
-export function requestIdFrom(req: Request): string {
-  const incoming = req.headers.get("x-request-id");
-  return incoming && /^[\w.-]{1,100}$/.test(incoming) ? incoming : randomUUID();
+export interface RequestScope {
+  requestId: string;
+  sql: Sql;
+  client: ApiClient;
 }
 
-export function json(body: unknown, status: number, requestId: string, extraHeaders: Record<string, string> = {}) {
-  return Response.json(body, {
-    status,
-    headers: { "x-request-id": requestId, "cache-control": "no-store", ...extraHeaders },
-  });
+export function json(body: unknown, status: number, requestId: string, headers: Record<string, string> = {}) {
+  return Response.json(body, { status, headers: { "x-request-id": requestId, "cache-control": "no-store", ...headers } });
 }
 
-export function problem(status: number, error: string, message: string, requestId: string, extra: Record<string, unknown> = {}) {
-  return json({ request_id: requestId, error, message, ...extra }, status, requestId);
+export function problem(status: number, error: string, message: string, requestId: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) {
+  return json({ request_id: requestId, error, message, ...extra }, status, requestId, headers);
+}
+
+export function serviceUnavailable(requestId: string) {
+  return problem(503, "service_unavailable", "Temporarily unable to process; retry later", requestId, {}, { "retry-after": "5" });
 }
 
 export function log(level: "info" | "warn" | "error", msg: string, fields: Record<string, unknown> = {}) {
@@ -25,42 +27,24 @@ export function log(level: "info" | "warn" | "error", msg: string, fields: Recor
   else console.log(line);
 }
 
-export class ServiceUnavailable extends Error {}
+function requestIdFrom(req: Request): string {
+  const incoming = req.headers.get("x-request-id");
+  return incoming && /^[\w.-]{1,100}$/.test(incoming) ? incoming : randomUUID();
+}
 
-/** Resolve the DB + authenticated client, or produce the error response to return. */
-export async function withAuth(
-  req: Request,
-  requestId: string,
-): Promise<{ sql: Sql; client: ApiClient } | { response: Response }> {
-  let sql: Sql;
-  try {
-    sql = getSql();
-  } catch (err) {
-    log("error", "database not configured", { request_id: requestId, err: String(err) });
-    return { response: problem(503, "service_unavailable", "Database is not configured", requestId) };
-  }
-  try {
-    const client = await authenticate(sql, req.headers);
-    if (!client) {
-      return {
-        response: json(
-          { request_id: requestId, error: "unauthorized", message: "Missing or invalid API key (send X-API-Key)" },
-          401,
-          requestId,
-          { "www-authenticate": 'Bearer realm="paxafe"' },
-        ),
-      };
+export function authed<Ctx>(name: string, handler: (req: Request, scope: RequestScope, ctx: Ctx) => Promise<Response>) {
+  return async (req: Request, ctx?: Ctx): Promise<Response> => {
+    const requestId = requestIdFrom(req);
+    try {
+      const sql = getSql();
+      const client = await authenticate(sql, req.headers);
+      if (!client) {
+        return problem(401, "unauthorized", "Missing or invalid API key (send X-API-Key)", requestId, {}, { "www-authenticate": 'Bearer realm="paxafe"' });
+      }
+      return await handler(req, { requestId, sql, client }, ctx as Ctx);
+    } catch (err) {
+      log("error", `${name} failed`, { request_id: requestId, err: String(err), stack: (err as Error).stack });
+      return serviceUnavailable(requestId);
     }
-    return { sql, client };
-  } catch (err) {
-    log("error", "auth lookup failed", { request_id: requestId, err: String(err) });
-    return {
-      response: json(
-        { request_id: requestId, error: "service_unavailable", message: "Temporarily unable to process; retry later" },
-        503,
-        requestId,
-        { "retry-after": "5" },
-      ),
-    };
-  }
+  };
 }

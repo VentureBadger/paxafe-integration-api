@@ -29,14 +29,11 @@ describe("replaying every sample in file order", () => {
 
     expect(outcomes).toEqual({
       "Standard Temperature Shipment": { status: "accepted", codes: ["SHIPMENT_DEVICE_MISMATCH"] },
-      // Same device + timestamp as the first reading: first write wins; bad coordinates reported too.
-      "Device A571992 Reading": { status: "duplicate", codes: ["INVALID_COORDINATES", "READING_ALREADY_EXISTS"] },
+      "Device A571992 Reading": { status: "conflict", codes: ["INVALID_COORDINATES", "READING_ALREADY_EXISTS"] },
       "GPS Location Shipment": { status: "accepted", codes: [] },
-      // San Francisco -> Richmond VA in one hour.
       "Vaccine Shipment Checkpoint": { status: "accepted", codes: ["SENSOR_SENTINEL_VALUE", "IMPLAUSIBLE_MOVEMENT"] },
-      // IMEI resolved from the registry (A571992 seen above); same timestamp as the first reading.
       "Device Name Only": {
-        status: "duplicate",
+        status: "conflict",
         codes: ["DEVICE_IMEI_RESOLVED", "READING_ALREADY_EXISTS", "READING_ALREADY_EXISTS"],
       },
       "Biologics Replenishment Shipment": { status: "accepted", codes: ["TIMESTAMP_UNIT_NORMALIZED"] },
@@ -45,11 +42,10 @@ describe("replaying every sample in file order", () => {
         status: "accepted",
         codes: ["NUMERIC_STRING_COERCED", "NUMERIC_STRING_COERCED", "NUMERIC_STRING_COERCED", "SHIPMENT_DEVICE_MISMATCH"],
       },
-      "Device A571992 Follow-up Reading": { status: "duplicate", codes: ["INVALID_COORDINATES", "READING_ALREADY_EXISTS"] },
+      "Device A571992 Follow-up Reading": { status: "conflict", codes: ["INVALID_COORDINATES", "READING_ALREADY_EXISTS"] },
       "Clinical Supply Shipment": { status: "accepted", codes: [] },
       "Minimal Data Payload": { status: "accepted", codes: [] },
       "Vaccine Shipment Southbound": { status: "accepted", codes: ["TIMESTAMP_MISMATCH"] },
-      // DeviceName "Ship33CABOL" was never seen with an IMEI.
       "Entity and Device Name": { status: "rejected", codes: ["MISSING_DEVICE_IMEI"] },
     });
 
@@ -58,12 +54,8 @@ describe("replaying every sample in file order", () => {
     const [{ events }] = await sql`select count(*)::int as events from ingest_events`;
     const [{ devices }] = await sql`select count(*)::int as devices from devices`;
     expect({ sensors, locations, events, devices }).toEqual({ sensors: 9, locations: 9, events: 13, devices: 6 });
-
-    // Every delivery, including the rejected one, keeps its raw payload for audit.
     const [rejected] = await sql`select raw_payload, issues from ingest_events where status = 'rejected'`;
     expect(rejected.raw_payload.DeviceName).toBe("Ship33CABOL");
-
-    // Typed columns and the contract payload agree; flags are queryable.
     const [flagged] = await sql`
       select quality_flags, px_payload from location_readings where 'IMPLAUSIBLE_MOVEMENT' = any (quality_flags)`;
     expect(flagged.px_payload.address.locality).toBe("Richmond");
@@ -82,7 +74,6 @@ describe("idempotency", () => {
   it("short-circuits an exact replay and links it to the original event", async () => {
     const payload = sample("GPS Location Shipment");
     const first = await ingest(payload, ctx());
-    // Same content, different key order: still the same delivery.
     const reordered = Object.fromEntries(Object.entries(payload).reverse());
     const replay = await ingest(reordered, ctx());
     expect(payloadHash(reordered)).toBe(payloadHash(payload));
@@ -103,7 +94,7 @@ describe("idempotency", () => {
     nameOnly.EntryTimeEpoch = 1739300000000;
     expect((await ingest(nameOnly, ctx())).status).toBe("rejected");
 
-    await ingest(sample("Standard Temperature Shipment"), ctx()); // registers A571992
+    await ingest(sample("Standard Temperature Shipment"), ctx());
     const retry = await ingest(nameOnly, ctx());
     expect(retry.status).toBe("accepted");
     expect(retry.readings[0].sensor.data?.device_imei).toBe("863257063350583");
@@ -133,10 +124,23 @@ describe("device registry", () => {
 
 describe("transactional safety", () => {
   it("rolls back everything if a statement fails mid-ingest", async () => {
-    await sql`alter table location_readings add constraint test_fail check (latitude < 0)`;
-    await expect(ingest(sample("GPS Location Shipment"), ctx())).rejects.toThrow();
+    await sql.unsafe(`
+      create function fail() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$;
+      create trigger fail before insert on location_readings for each statement execute function fail();
+    `);
+    await expect(ingest(sample("GPS Location Shipment"), ctx())).rejects.toThrow("boom");
     const [{ events }] = await sql`select count(*)::int as events from ingest_events`;
     const [{ sensors }] = await sql`select count(*)::int as sensors from sensor_readings`;
     expect({ events, sensors }).toEqual({ events: 0, sensors: 0 });
+  });
+
+  it("records a payload the database refuses as rejected, so the sender does not retry it forever", async () => {
+    await sql`alter table location_readings add constraint test_fail check (latitude < 0)`;
+    const r = await ingest(sample("GPS Location Shipment"), ctx());
+    expect(r).toMatchObject({ status: "rejected", issues: [{ code: "UNSTORABLE_VALUE" }] });
+    const [event] = await sql`select status, raw_payload from ingest_events`;
+    expect(event.status).toBe("rejected");
+    expect(event.raw_payload).not.toBeNull();
+    expect(await sql`select 1 from sensor_readings`).toHaveLength(0);
   });
 });

@@ -2,20 +2,20 @@ import { ADAPTERS } from "@/lib/providers";
 
 const endpoints: [string, string, string][] = [
   ["POST", "/api/webhook/{provider}", "Ingest one delivery (or an array of up to 100). Requires an X-API-Key scoped to that provider."],
-  ["GET", "/api/events", "Ingestion log, newest first. ?status=rejected&provider=&device_imei=&limit=&before="],
+  ["GET", "/api/events", "Ingestion log, newest first. ?status=rejected&provider=&device_imei=&limit=&cursor="],
   ["GET", "/api/events/:id", "One delivery: raw payload, issues, and the PAXAFE records it produced."],
-  ["GET", "/api/readings", "Stored PAXAFE records. ?device_imei=|device_id=|shipment_id=&provider=&from=&to=&limit="],
-  ["GET", "/api/health", "Liveness and database readiness (no auth)."],
+  ["GET", "/api/readings", "Stored PAXAFE records. Requires device_imei, device_id or shipment_id; optional provider, from, to, limit."],
+  ["GET", "/api/health", "Liveness and database readiness. The only endpoint without an API key."],
 ];
 
 const responses: [string, string][] = [
-  ["200", "accepted / partial / duplicate: stored or already stored. Do not retry."],
-  ["207", "Batch: one result per item, in order."],
-  ["400 413 415", "Malformed request (bad JSON, too large, wrong content type)."],
+  ["200", "accepted / partial: stored. duplicate: already stored. conflict: a different reading already exists for that device and time. Do not retry."],
+  ["207", "Batch: one result per item, in order. Retry only items with status \"error\"."],
+  ["400 413 415", "Malformed request: bad JSON, nesting over 32 levels, a U+0000 character, a bad batch size, too large, or wrong content type."],
   ["401", "Missing, invalid or revoked API key."],
   ["403 / 404", "Key not scoped to this provider / unknown provider."],
-  ["422", "rejected: payload unusable (e.g. no IMEI, no timestamp). Raw payload kept for audit."],
-  ["503", "Transient failure. Nothing was committed; safe to retry (processing is idempotent)."],
+  ["422", "rejected: payload unusable (e.g. no IMEI, no timestamp). Raw payload kept for audit. Do not retry."],
+  ["503", "Transient failure; nothing from this delivery was committed. Safe to retry."],
 ];
 
 export default function Home() {

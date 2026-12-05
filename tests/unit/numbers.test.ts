@@ -3,14 +3,14 @@ import { coerceNumber, haversineKm, roundHalfAwayFromZero } from "@/lib/transfor
 
 describe("roundHalfAwayFromZero", () => {
   it.each([
-    [-0.5625, 3, -0.563], // Math.round would give -0.562; PAXAFE example expects -0.563
+    [-0.5625, 3, -0.563],
     [-0.4375, 3, -0.438],
     [0.6875, 3, 0.688],
     [0.9901862198596787, 3, 0.99],
     [10.078125, 2, 10.08],
     [4.625, 2, 4.63],
     [6.125, 2, 6.13],
-    [1.005, 2, 1.01], // naive x*100 rounding gives 1.00
+    [1.005, 2, 1.01],
     [38.70000076293945, 1, 38.7],
     [-100, 2, -100],
     [0, 3, 0],

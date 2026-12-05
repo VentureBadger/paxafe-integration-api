@@ -31,12 +31,11 @@ describe("passive logger uploads (Elpro adapter)", () => {
     const [device] = await sql`select * from devices where provider = 'Elpro'`;
     expect(device).toMatchObject({ device_imei: "EP4F2A91C7", device_name: "Pallet-7" });
     const [event] = await sql`select transform_version, reading_at from ingest_events`;
-    expect(event.transform_version).toBe("elpro@1");
+    expect(event.transform_version).toBe(elproAdapter.transformVersion);
   });
 
   it("dedupes overlapping uploads row by row (loggers re-send their whole memory)", async () => {
     await ingestPayload(sql, elproAdapter, elproUpload(), ctx());
-    // Next upload: the same 5 rows plus 3 new ones, uploaded later from elsewhere.
     const base = elproUpload().series as { values: number[][] };
     const second = elproUpload({
       uploadedAt: "2025-02-10T10:00:00+01:00",
@@ -45,9 +44,35 @@ describe("passive logger uploads (Elpro adapter)", () => {
     });
     const r = await ingestPayload(sql, elproAdapter, second, ctx());
     expect(r.status).toBe("accepted");
-    expect(r.readings.map((x) => x.sensor.outcome)).toEqual(["conflict", "conflict", "conflict", "conflict", "conflict", "inserted", "inserted", "inserted", "inserted"]);
+    expect(r.readings.map((x) => x.sensor.outcome)).toEqual(["duplicate", "duplicate", "duplicate", "duplicate", "duplicate", "inserted", "inserted", "inserted", "inserted"]);
+    expect(r.issues).toEqual([]);
     expect(await count("sensor_readings")).toBe(9);
     expect(await count("location_readings")).toBe(2);
+  });
+
+  it("reports a re-uploaded row whose value changed as a conflict and keeps the first", async () => {
+    await ingestPayload(sql, elproAdapter, elproUpload({ uploadLocation: null }), ctx());
+    const base = elproUpload().series as { values: number[][] };
+    const changed = elproUpload({
+      uploadLocation: null,
+      series: { start: "2025-02-10T08:00:00+01:00", intervalSeconds: 900, values: [[99, 45.2, 4.9], ...base.values.slice(1)] },
+    });
+    const r = await ingestPayload(sql, elproAdapter, changed, ctx());
+    expect(r.status).toBe("conflict");
+    expect(r.readings[0].sensor.outcome).toBe("conflict");
+    expect(r.issues).toEqual([expect.objectContaining({ code: "READING_ALREADY_EXISTS", reading_index: 0 })]);
+    const [first] = await sql`select temperature_c from sensor_readings order by recorded_at limit 1`;
+    expect(Number(first.temperature_c)).toBe(5);
+  });
+
+  it("puts each quality flag on the row it belongs to", async () => {
+    const upload = elproUpload({
+      uploadLocation: null,
+      series: { start: "2025-02-10T08:00:00+01:00", intervalSeconds: 900, values: [[41, 45], [41, 45, 5], [327.67, 45, 5]] },
+    });
+    await ingestPayload(sql, elproAdapter, upload, ctx());
+    const rows = await sql`select quality_flags from sensor_readings order by recorded_at`;
+    expect(rows.map((r) => r.quality_flags)).toEqual([[], ["SENSOR_SENTINEL_VALUE"]]);
   });
 
   it("keeps the same hardware id from different providers apart", async () => {
@@ -84,7 +109,6 @@ describe("reprocessing", () => {
 
   it("regenerates rows written by an older transform version (--stale)", async () => {
     await ingestAllSamples();
-    // Simulate rows produced by a previous, buggy mapping.
     await sql`
       update sensor_readings
       set px_payload = jsonb_set(px_payload, '{temperature}', '999'), temperature_c = 999, transform_version = 'tive@0'
@@ -92,13 +116,12 @@ describe("reprocessing", () => {
     await sql`update ingest_events set transform_version = 'tive@0' where device_imei = '866088073468440'`;
 
     const summary = await reprocessEvents(sql, { provider: "Tive", staleOnly: true });
-    expect(summary.events).toBe(3); // the three B234567 events
+    expect(summary.events).toBe(3);
     expect(summary.sensor.updated).toBe(3);
 
     const rows = await sql`select temperature_c, transform_version, px_payload from sensor_readings where device_imei = '866088073468440' order by recorded_at`;
     expect(rows.map((r) => Number(r.temperature_c))).toEqual([4.5, 4.63, 4.75]);
-    expect(rows.every((r) => r.transform_version === "tive@1" && r.px_payload.temperature !== 999)).toBe(true);
-    // Nothing else was touched.
+    expect(rows.every((r) => r.transform_version === tiveAdapter.transformVersion && r.px_payload.temperature !== 999)).toBe(true);
     expect((await reprocessEvents(sql, { staleOnly: true })).events).toBe(0);
   });
 
@@ -107,7 +130,7 @@ describe("reprocessing", () => {
     nameOnly.EntryTimeEpoch = 1739300000000;
     const first = await ingestPayload(sql, tiveAdapter, nameOnly, ctx());
     expect(first.status).toBe("rejected");
-    await ingestPayload(sql, tiveAdapter, sample("Standard Temperature Shipment"), ctx()); // registers A571992
+    await ingestPayload(sql, tiveAdapter, sample("Standard Temperature Shipment"), ctx());
 
     const summary = await reprocessEvents(sql, { eventIds: [first.event_id] });
     expect(summary.status_changes).toEqual({ "rejected->accepted": 1 });
@@ -127,7 +150,6 @@ describe("reprocessing", () => {
 
   it("reports readings a new mapping no longer produces, without deleting them", async () => {
     const r = await ingestPayload(sql, tiveAdapter, sample("GPS Location Shipment"), ctx());
-    // Pretend the raw payload had a bad fix all along (e.g. the new mapping rejects it).
     await sql`update ingest_events set raw_payload = jsonb_set(raw_payload, '{Location,Latitude}', '95') where id = ${r.event_id}`;
     const summary = await reprocessEvents(sql, { eventIds: [r.event_id] });
     expect(summary.orphaned_readings).toBe(1);

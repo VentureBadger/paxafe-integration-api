@@ -1,25 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Sql } from "./db/client";
+import { inTransaction, type Sql } from "./db/client";
 import type { AdapterResult, NormalizedReading, ProviderAdapter } from "./providers/types";
-import { validateContract } from "./transform/contract";
+import { contractErrors } from "./transform/contract";
 import { haversineKm } from "./transform/numbers";
-import type { Issue, PxLocation, PxSensor } from "./transform/types";
+import type { Issue, IssueScope, PxLocation, PxSensor } from "./transform/types";
 
-/** Faster than any real cold-chain mode, airfreight included (~900 km/h cruise). */
-export const MAX_PLAUSIBLE_SPEED_KMH = 1000;
-/** Below this time gap, speed is computed over this floor so jitter between near-simultaneous fixes is not flagged. */
+const MAX_PLAUSIBLE_SPEED_KMH = 1000;
 const MIN_SPEED_WINDOW_MS = 60_000;
 
-export type IngestStatus = "accepted" | "partial" | "duplicate" | "rejected";
-
-/**
- * inserted   new row
- * updated    row from this same event regenerated (reprocessing)
- * unchanged  row from this same event, identical (reprocessing)
- * conflict   another event already owns this device + timestamp (first write wins)
- * dropped    the record was not produced, or failed the PAXAFE contract
- */
-export type WriteOutcome = "inserted" | "updated" | "unchanged" | "conflict" | "dropped";
+export type IngestStatus = "accepted" | "partial" | "duplicate" | "conflict" | "rejected";
+export type WriteOutcome = "inserted" | "updated" | "unchanged" | "duplicate" | "conflict" | "dropped";
 
 export interface RecordOutcome<T> {
   stored: boolean;
@@ -28,6 +18,7 @@ export interface RecordOutcome<T> {
 }
 
 export interface ReadingOutcome {
+  index: number;
   timestamp: number;
   sensor: RecordOutcome<PxSensor>;
   location: RecordOutcome<PxLocation>;
@@ -49,19 +40,17 @@ export interface IngestContext {
   now?: number;
 }
 
-/** postgres.js types TransactionSql without its tagged-template call signature; at runtime it is a full Sql. */
-type Tx = Sql;
+interface Persisted {
+  status: IngestStatus;
+  readings: ReadingOutcome[];
+  issues: Issue[];
+}
 
-/* --------------------------------- hashing -------------------------------- */
-
-/** Key-order-independent JSON, so semantically identical retries hash identically. */
-export function canonicalJson(value: unknown): string {
+function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (value && typeof value === "object") {
-    const entries = Object.keys(value as Record<string, unknown>)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`);
-    return `{${entries.join(",")}}`;
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
 }
@@ -74,73 +63,186 @@ export function httpStatusFor(status: IngestStatus): number {
   return status === "rejected" ? 422 : 200;
 }
 
-/* ------------------------------ transform step ----------------------------- */
-
-/**
- * Drop any record that does not satisfy the published PAXAFE schema (defence
- * against adapter bugs) or that claims a different provider than the adapter
- * that produced it.
- */
 export function enforceContract(adapter: ProviderAdapter, result: AdapterResult): AdapterResult {
   if (result.status === "rejected") return result;
   const issues = [...result.issues];
-  let droppedAny = false;
+  const violation = (scope: IssueScope, index: number, message: string) =>
+    issues.push({ code: "CONTRACT_VIOLATION", severity: "error", scope, field: "$", message, reading_index: index });
 
-  const check = <T extends PxSensor | PxLocation>(kind: "sensor" | "location", rec: T | null, i: number): T | null => {
-    if (!rec) return null;
-    const errors = [...validateContract(kind, rec).errors];
-    if (rec.provider !== adapter.provider) errors.push(`provider is "${rec.provider}", expected "${adapter.provider}"`);
-    if (errors.length === 0) return rec;
-    issues.push({
-      code: "CONTRACT_VIOLATION",
-      severity: "error",
-      scope: kind,
-      field: "$",
-      message: `${kind} record failed PAXAFE schema: ${errors.join("; ")}`,
-      reading_index: i,
-    });
-    console.error(JSON.stringify({ level: "error", msg: `px ${kind} contract violation`, provider: adapter.provider, errors }));
-    droppedAny = true;
+  const check = <T extends PxSensor | PxLocation>(kind: "sensor" | "location", record: T | null, index: number): T | null => {
+    if (!record) return null;
+    const errors = contractErrors(kind, record);
+    if (record.provider !== adapter.provider) errors.push(`provider is "${record.provider}", expected "${adapter.provider}"`);
+    if (record.device_imei !== result.device.hardware_id) errors.push(`device_imei does not match the delivery's device`);
+    if (errors.length === 0) return record;
+    violation(kind, index, `${kind} record failed the PAXAFE contract: ${errors.join("; ")}`);
     return null;
   };
 
-  const readings = result.readings
-    .map((r, i) => ({ ...r, sensor: check("sensor", r.sensor, i), location: check("location", r.location, i) }))
-    .filter((r) => r.sensor || r.location);
+  const seen = new Set<number>();
+  const readings: NormalizedReading[] = [];
+  for (const r of result.readings) {
+    if (seen.has(r.timestamp)) {
+      violation("sensor", r.index, "Another reading in this delivery has the same timestamp; reading dropped");
+      continue;
+    }
+    seen.add(r.timestamp);
+    const checked = { ...r, sensor: check("sensor", r.sensor, r.index), location: check("location", r.location, r.index) };
+    if (checked.sensor || checked.location) readings.push(checked);
+  }
 
+  const droppedAny = issues.length > result.issues.length;
   const status = readings.length === 0 ? "rejected" : droppedAny ? "partial" : result.status;
   return { ...result, readings, issues, status };
 }
 
-/* -------------------------------- persistence ------------------------------ */
+interface Fix {
+  latitude: number;
+  longitude: number;
+  timestamp: number;
+  accuracy: number | null;
+}
+
+export function movementIssue(prev: Fix, next: Fix, readingIndex: number): Issue | null {
+  const slackKm = ((prev.accuracy ?? 0) + (next.accuracy ?? 0)) / 1000;
+  const distanceKm = Math.max(0, haversineKm(prev.latitude, prev.longitude, next.latitude, next.longitude) - slackKm);
+  const hours = Math.max(next.timestamp - prev.timestamp, MIN_SPEED_WINDOW_MS) / 3_600_000;
+  const speedKmh = distanceKm / hours;
+  if (speedKmh <= MAX_PLAUSIBLE_SPEED_KMH) return null;
+  return {
+    code: "IMPLAUSIBLE_MOVEMENT",
+    severity: "warning",
+    scope: "location",
+    field: "Location",
+    message: `Moved ${distanceKm.toFixed(0)} km since ${new Date(prev.timestamp).toISOString()} (~${speedKmh.toFixed(0)} km/h); location flagged`,
+    value: { distance_km: Math.round(distanceKm), speed_kmh: Math.round(speedKmh) },
+    reading_index: readingIndex,
+  };
+}
+
+async function movementIssues(tx: Sql, provider: string, hardwareId: string, readings: NormalizedReading[]): Promise<Issue[]> {
+  const fixes = readings.filter((r) => r.location).sort((a, b) => a.timestamp - b.timestamp);
+  if (fixes.length === 0) return [];
+  const [last] = await tx<{ latitude: number; longitude: number; recorded_at: Date; location_accuracy_m: number | null }[]>`
+    select latitude, longitude, recorded_at, location_accuracy_m from location_readings
+    where device_imei = ${hardwareId} and provider = ${provider} and recorded_at < ${new Date(fixes[0].timestamp)}
+    order by recorded_at desc limit 1
+  `;
+  let prev: Fix | null = last
+    ? { latitude: last.latitude, longitude: last.longitude, timestamp: last.recorded_at.getTime(), accuracy: last.location_accuracy_m }
+    : null;
+  const issues: Issue[] = [];
+  for (const r of fixes) {
+    const l = r.location!;
+    const next = { latitude: l.latitude, longitude: l.longitude, timestamp: l.timestamp, accuracy: l.location_accuracy };
+    const issue = prev && movementIssue(prev, next, r.index);
+    if (issue) issues.push(issue);
+    prev = next;
+  }
+  return issues;
+}
+
+const KEY_COLUMNS = ["device_imei", "recorded_at", "provider"];
+
+const SENSOR_COLUMNS = {
+  device_imei: "text", recorded_at: "timestamptz", provider: "text", event_id: "uuid", device_id: "text", device_type: "text",
+  temperature_c: "numeric", probe_temperature_c: "numeric", humidity_pct: "numeric", light_lux: "numeric",
+  accel_x: "numeric", accel_y: "numeric", accel_z: "numeric", accel_magnitude: "numeric", box_open: "boolean",
+  shipment_id: "text", quality_flags: "text[]", extras: "jsonb", transform_version: "text", px_payload: "jsonb",
+};
+
+const LOCATION_COLUMNS = {
+  device_imei: "text", recorded_at: "timestamptz", provider: "text", event_id: "uuid", device_id: "text", device_type: "text",
+  latitude: "float8", longitude: "float8", altitude_m: "numeric", location_accuracy_m: "integer",
+  location_accuracy_category: "text", location_source: "text", street: "text", locality: "text", state: "text",
+  country: "text", postal_code: "text", full_address: "text", battery_level: "smallint", cellular_dbm: "numeric",
+  wifi_access_points: "integer", shipment_id: "text", quality_flags: "text[]", transform_version: "text", px_payload: "jsonb",
+};
+
+function sensorRow(s: PxSensor, r: NormalizedReading) {
+  return {
+    device_id: s.device_id, device_type: s.type, temperature_c: s.temperature, probe_temperature_c: r.probe_temperature,
+    humidity_pct: s.humidity, light_lux: s.light_level, accel_x: s.accelerometer?.x ?? null, accel_y: s.accelerometer?.y ?? null,
+    accel_z: s.accelerometer?.z ?? null, accel_magnitude: s.accelerometer?.magnitude ?? null, box_open: s.box_open, extras: r.extras,
+  };
+}
+
+function locationRow(l: PxLocation) {
+  return {
+    device_id: l.device_id, device_type: l.type, latitude: l.latitude, longitude: l.longitude, altitude_m: l.altitude,
+    location_accuracy_m: l.location_accuracy, location_accuracy_category: l.location_accuracy_category,
+    location_source: l.location_source, street: l.address?.street ?? null, locality: l.address?.locality ?? null,
+    state: l.address?.state ?? null, country: l.address?.country ?? null, postal_code: l.address?.postal_code ?? null,
+    full_address: l.address?.full_address ?? null, battery_level: l.battery_level, cellular_dbm: l.cellular_dbm,
+    wifi_access_points: l.wifi_access_points,
+  };
+}
+
+interface PendingWrite {
+  timestamp: number;
+  record: PxSensor | PxLocation;
+  row: Record<string, unknown>;
+}
+
+// First write wins: a row is only ever updated by the event that inserted it (reprocessing), never by another.
+// `xmax = 0` is true only for rows this statement inserted.
+async function writeReadings(
+  tx: Sql,
+  table: "sensor_readings" | "location_readings",
+  columns: Record<string, string>,
+  writes: PendingWrite[],
+  eventId: string,
+): Promise<Map<number, WriteOutcome>> {
+  const outcomes = new Map<number, WriteOutcome>();
+  if (writes.length === 0) return outcomes;
+
+  const names = Object.keys(columns);
+  const mutable = names.filter((n) => !KEY_COLUMNS.includes(n) && n !== "event_id");
+  const list = names.join(", ");
+  const definition = names.map((n) => `${n} ${columns[n]}`).join(", ");
+  const assignments = mutable.map((n) => `${n} = excluded.${n}`).join(", ");
+  const current = mutable.map((n) => `${table}.${n}`).join(", ");
+  const incoming = mutable.map((n) => `excluded.${n}`).join(", ");
+
+  const written = await tx<{ recorded_at: Date; inserted: boolean }[]>`
+    insert into ${tx(table)} (${tx.unsafe(list)})
+    select ${tx.unsafe(list)} from jsonb_to_recordset(${tx.json(writes.map((w) => w.row) as never)}) as r(${tx.unsafe(definition)})
+    on conflict (device_imei, recorded_at, provider) do update set ${tx.unsafe(assignments)}
+    where ${tx(table)}.event_id = excluded.event_id and (${tx.unsafe(current)}) is distinct from (${tx.unsafe(incoming)})
+    returning recorded_at, (xmax = 0) as inserted
+  `;
+  for (const w of written) outcomes.set(w.recorded_at.getTime(), w.inserted ? "inserted" : "updated");
+
+  const untouched = writes.filter((w) => !outcomes.has(w.timestamp));
+  if (untouched.length > 0) {
+    const { device_imei, provider } = untouched[0].record;
+    const existing = await tx<{ recorded_at: Date; event_id: string; px_payload: unknown }[]>`
+      select recorded_at, event_id, px_payload from ${tx(table)}
+      where device_imei = ${device_imei} and provider = ${provider}
+        and recorded_at = any(${untouched.map((w) => new Date(w.timestamp).toISOString())}::timestamptz[])
+    `;
+    const byTime = new Map(existing.map((e) => [e.recorded_at.getTime(), e]));
+    for (const w of untouched) {
+      const owner = byTime.get(w.timestamp);
+      const outcome = owner?.event_id === eventId ? "unchanged" : canonicalJson(owner?.px_payload) === canonicalJson(w.record) ? "duplicate" : "conflict";
+      outcomes.set(w.timestamp, outcome);
+    }
+  }
+  return outcomes;
+}
 
 function flagsFor(issues: Issue[], scope: "sensor" | "location", index: number): string[] {
-  return [
-    ...new Set(
-      issues
-        .filter((i) => (i.scope === scope || i.scope === "payload") && (i.reading_index === undefined || i.reading_index === index))
-        .map((i) => i.code),
-    ),
-  ];
+  const relevant = issues.filter((i) => (i.scope === scope || i.scope === "payload") && (i.reading_index ?? index) === index);
+  return [...new Set(relevant.map((i) => i.code))];
 }
 
-async function resolveHardwareId(tx: Tx, adapter: ProviderAdapter, raw: unknown): Promise<string | null> {
-  const name = adapter.identityLookup?.(raw);
-  if (!name) return null;
-  const matches = await tx<{ device_imei: string }[]>`
-    select device_imei from devices where provider = ${adapter.provider} and device_name = ${name} limit 2
-  `;
-  // Only resolve when unambiguous: two devices sharing a name means we cannot know which one this is.
-  return matches.length === 1 ? matches[0].device_imei : null;
-}
-
-async function upsertDevice(tx: Tx, adapter: ProviderAdapter, result: AdapterResult, latest: Date) {
+async function upsertDevice(tx: Sql, adapter: ProviderAdapter, result: AdapterResult) {
   const d = result.device;
+  const latest = new Date(Math.max(...result.readings.map((r) => r.timestamp)));
   await tx`
     insert into devices (provider, device_imei, device_name, entity_name, account_id, last_reading_at)
     values (${adapter.provider}, ${d.hardware_id}, ${d.device_id}, ${d.entity_name}, ${d.account_id}, ${latest})
     on conflict (provider, device_imei) do update set
-      -- Names can be reprogrammed: only a newer reading may rename the device.
       device_name = case when excluded.last_reading_at >= coalesce(devices.last_reading_at, '-infinity')
                          then excluded.device_name else devices.device_name end,
       entity_name = coalesce(excluded.entity_name, devices.entity_name),
@@ -150,17 +252,17 @@ async function upsertDevice(tx: Tx, adapter: ProviderAdapter, result: AdapterRes
   `;
 }
 
-async function upsertShipment(tx: Tx, result: AdapterResult) {
-  const ship = result.shipment;
-  if (!ship) return;
+async function upsertShipment(tx: Sql, result: AdapterResult) {
+  const s = result.shipment;
+  if (!s) return;
   await tx`
     insert into shipments (
       shipment_id, public_shipment_id, description, carrier,
       ship_from_lat, ship_from_lng, ship_from_address, ship_to_lat, ship_to_lng, ship_to_address
     ) values (
-      ${ship.shipment_id}, ${ship.public_shipment_id}, ${ship.description}, ${ship.carrier},
-      ${ship.ship_from?.latitude ?? null}, ${ship.ship_from?.longitude ?? null}, ${ship.ship_from?.address ?? null},
-      ${ship.ship_to?.latitude ?? null}, ${ship.ship_to?.longitude ?? null}, ${ship.ship_to?.address ?? null}
+      ${s.shipment_id}, ${s.public_shipment_id}, ${s.description}, ${s.carrier},
+      ${s.ship_from?.latitude ?? null}, ${s.ship_from?.longitude ?? null}, ${s.ship_from?.address ?? null},
+      ${s.ship_to?.latitude ?? null}, ${s.ship_to?.longitude ?? null}, ${s.ship_to?.address ?? null}
     )
     on conflict (shipment_id) do update set
       public_shipment_id = coalesce(excluded.public_shipment_id, shipments.public_shipment_id),
@@ -176,289 +278,156 @@ async function upsertShipment(tx: Tx, result: AdapterResult) {
   `;
 }
 
-/**
- * Movement plausibility vs. the device's previous fix. Flagged, not dropped:
- * either fix could be the wrong one, and an analyst needs to see both.
- */
-async function movementIssue(tx: Tx, location: PxLocation, index: number): Promise<Issue | null> {
-  const [prev] = await tx<{ latitude: number; longitude: number; recorded_at: Date; location_accuracy_m: number | null }[]>`
-    select latitude, longitude, recorded_at, location_accuracy_m
-    from location_readings
-    where provider = ${location.provider} and device_imei = ${location.device_imei}
-      and recorded_at < ${new Date(location.timestamp)}
-    order by recorded_at desc
-    limit 1
-  `;
-  if (!prev) return null;
-  const slackKm = ((prev.location_accuracy_m ?? 0) + (location.location_accuracy ?? 0)) / 1000;
-  const distanceKm = Math.max(0, haversineKm(prev.latitude, prev.longitude, location.latitude, location.longitude) - slackKm);
-  const dtMs = Math.max(location.timestamp - prev.recorded_at.getTime(), MIN_SPEED_WINDOW_MS);
-  const speedKmh = distanceKm / (dtMs / 3_600_000);
-  if (speedKmh <= MAX_PLAUSIBLE_SPEED_KMH) return null;
-  return {
-    code: "IMPLAUSIBLE_MOVEMENT",
-    severity: "warning",
-    scope: "location",
-    field: "Location",
-    message: `Moved ${distanceKm.toFixed(0)} km since ${prev.recorded_at.toISOString()} (~${speedKmh.toFixed(0)} km/h); location flagged`,
-    value: { distance_km: Math.round(distanceKm), speed_kmh: Math.round(speedKmh) },
-    reading_index: index,
-  };
-}
-
-/** When the guarded upsert returned no row, find out whether this event owns the existing row. */
-async function ownerOutcome(tx: Tx, table: "sensor_readings" | "location_readings", rec: PxSensor | PxLocation, eventId: string): Promise<WriteOutcome> {
-  const [row] = await tx<{ event_id: string }[]>`
-    select event_id from ${tx(table)}
-    where device_imei = ${rec.device_imei} and recorded_at = ${new Date(rec.timestamp)} and provider = ${rec.provider}
-  `;
-  return row?.event_id === eventId ? "unchanged" : "conflict";
-}
-
-/*
- * Reading writes use one guarded upsert for both first-time ingest and
- * reprocessing:
- *   - no row for (device, time)             -> insert
- *   - row owned by THIS event, content new  -> update (reprocessing after a mapping change)
- *   - row owned by another event            -> untouched (first write wins)
- * `xmax = 0` distinguishes inserted from updated rows.
- */
-async function writeSensor(
-  tx: Tx,
-  s: PxSensor,
-  r: NormalizedReading,
-  eventId: string,
-  shipmentId: string | null,
-  flags: string[],
-  version: string,
-): Promise<WriteOutcome> {
-  const rows = await tx<{ inserted: boolean }[]>`
-    insert into sensor_readings (
-      event_id, device_imei, device_id, provider, device_type, recorded_at,
-      temperature_c, probe_temperature_c, humidity_pct, light_lux,
-      accel_x, accel_y, accel_z, accel_magnitude, box_open, shipment_id,
-      quality_flags, extras, transform_version, px_payload
-    ) values (
-      ${eventId}, ${s.device_imei}, ${s.device_id}, ${s.provider}, ${s.type}, ${new Date(s.timestamp)},
-      ${s.temperature}, ${r.probe_temperature}, ${s.humidity}, ${s.light_level},
-      ${s.accelerometer?.x ?? null}, ${s.accelerometer?.y ?? null}, ${s.accelerometer?.z ?? null},
-      ${s.accelerometer?.magnitude ?? null}, ${s.box_open}, ${shipmentId},
-      ${flags}::text[], ${tx.json(r.extras as never)}, ${version}, ${tx.json(s as never)}
-    )
-    on conflict on constraint sensor_readings_device_time_key do update set
-      device_id = excluded.device_id, temperature_c = excluded.temperature_c,
-      probe_temperature_c = excluded.probe_temperature_c, humidity_pct = excluded.humidity_pct,
-      light_lux = excluded.light_lux, accel_x = excluded.accel_x, accel_y = excluded.accel_y,
-      accel_z = excluded.accel_z, accel_magnitude = excluded.accel_magnitude, box_open = excluded.box_open,
-      shipment_id = excluded.shipment_id, quality_flags = excluded.quality_flags, extras = excluded.extras,
-      transform_version = excluded.transform_version, px_payload = excluded.px_payload
-    where sensor_readings.event_id = excluded.event_id
-      and (sensor_readings.px_payload, sensor_readings.quality_flags, sensor_readings.extras,
-           sensor_readings.probe_temperature_c, sensor_readings.transform_version)
-          is distinct from
-          (excluded.px_payload, excluded.quality_flags, excluded.extras,
-           excluded.probe_temperature_c, excluded.transform_version)
-    returning (xmax = 0) as inserted
-  `;
-  if (rows.length > 0) return rows[0].inserted ? "inserted" : "updated";
-  return ownerOutcome(tx, "sensor_readings", s, eventId);
-}
-
-async function writeLocation(
-  tx: Tx,
-  l: PxLocation,
-  eventId: string,
-  shipmentId: string | null,
-  flags: string[],
-  version: string,
-): Promise<WriteOutcome> {
-  const rows = await tx<{ inserted: boolean }[]>`
-    insert into location_readings (
-      event_id, device_imei, device_id, provider, device_type, recorded_at,
-      latitude, longitude, altitude_m, location_accuracy_m, location_accuracy_category, location_source,
-      street, locality, state, country, postal_code, full_address,
-      battery_level, cellular_dbm, wifi_access_points, shipment_id, quality_flags, transform_version, px_payload
-    ) values (
-      ${eventId}, ${l.device_imei}, ${l.device_id}, ${l.provider}, ${l.type}, ${new Date(l.timestamp)},
-      ${l.latitude}, ${l.longitude}, ${l.altitude}, ${l.location_accuracy}, ${l.location_accuracy_category},
-      ${l.location_source}, ${l.address?.street ?? null}, ${l.address?.locality ?? null},
-      ${l.address?.state ?? null}, ${l.address?.country ?? null}, ${l.address?.postal_code ?? null},
-      ${l.address?.full_address ?? null}, ${l.battery_level}, ${l.cellular_dbm}, ${l.wifi_access_points},
-      ${shipmentId}, ${flags}::text[], ${version}, ${tx.json(l as never)}
-    )
-    on conflict on constraint location_readings_device_time_key do update set
-      device_id = excluded.device_id, latitude = excluded.latitude, longitude = excluded.longitude,
-      altitude_m = excluded.altitude_m, location_accuracy_m = excluded.location_accuracy_m,
-      location_accuracy_category = excluded.location_accuracy_category, location_source = excluded.location_source,
-      street = excluded.street, locality = excluded.locality, state = excluded.state, country = excluded.country,
-      postal_code = excluded.postal_code, full_address = excluded.full_address,
-      battery_level = excluded.battery_level, cellular_dbm = excluded.cellular_dbm,
-      wifi_access_points = excluded.wifi_access_points, shipment_id = excluded.shipment_id,
-      quality_flags = excluded.quality_flags, transform_version = excluded.transform_version,
-      px_payload = excluded.px_payload
-    where location_readings.event_id = excluded.event_id
-      and (location_readings.px_payload, location_readings.quality_flags, location_readings.transform_version)
-          is distinct from (excluded.px_payload, excluded.quality_flags, excluded.transform_version)
-    returning (xmax = 0) as inserted
-  `;
-  if (rows.length > 0) return rows[0].inserted ? "inserted" : "updated";
-  return ownerOutcome(tx, "location_readings", l, eventId);
-}
-
 const STORED: WriteOutcome[] = ["inserted", "updated", "unchanged"];
 
-/**
- * Persist an adapter result for `eventId` (new or existing): device, shipment,
- * readings. Shared by first-time ingest and reprocessing. Returns per-reading
- * outcomes, the final status, and the issue list (adapter issues plus any
- * raised here).
- */
-export async function persistResult(tx: Tx, adapter: ProviderAdapter, result: AdapterResult, eventId: string) {
+export async function persistResult(tx: Sql, adapter: ProviderAdapter, result: AdapterResult, eventId: string): Promise<Persisted> {
   const issues = [...result.issues];
-  if (result.status === "rejected" || !result.device.hardware_id || result.readings.length === 0) {
-    return { status: "rejected" as IngestStatus, readings: [] as ReadingOutcome[], issues };
+  const hardwareId = result.device.hardware_id;
+  if (result.status === "rejected" || !hardwareId || result.readings.length === 0) {
+    return { status: "rejected", readings: [], issues };
   }
 
-  // Chronological order, so movement checks within one delivery see earlier fixes.
-  const ordered = result.readings.map((r, i) => ({ r, i })).sort((a, b) => a.r.timestamp - b.r.timestamp);
-  const latest = new Date(ordered[ordered.length - 1].r.timestamp);
-  await upsertDevice(tx, adapter, result, latest);
-  await upsertShipment(tx, result);
+  issues.push(...(await movementIssues(tx, adapter.provider, hardwareId, result.readings)));
+
   const shipmentId = result.shipment?.shipment_id ?? null;
+  const common = (record: PxSensor | PxLocation, scope: "sensor" | "location", index: number) => ({
+    device_imei: record.device_imei,
+    recorded_at: new Date(record.timestamp).toISOString(),
+    provider: record.provider,
+    event_id: eventId,
+    shipment_id: shipmentId,
+    quality_flags: flagsFor(issues, scope, index),
+    transform_version: adapter.transformVersion,
+    px_payload: record,
+  });
+  const sensorWrites = result.readings.flatMap((r) =>
+    r.sensor ? [{ timestamp: r.timestamp, record: r.sensor, row: { ...common(r.sensor, "sensor", r.index), ...sensorRow(r.sensor, r) } }] : [],
+  );
+  const locationWrites = result.readings.flatMap((r) =>
+    r.location ? [{ timestamp: r.timestamp, record: r.location, row: { ...common(r.location, "location", r.index), ...locationRow(r.location) } }] : [],
+  );
+  const sensorOutcomes = await writeReadings(tx, "sensor_readings", SENSOR_COLUMNS, sensorWrites, eventId);
+  const locationOutcomes = await writeReadings(tx, "location_readings", LOCATION_COLUMNS, locationWrites, eventId);
 
-  const outcomes: ReadingOutcome[] = new Array(result.readings.length);
-  for (const { r, i } of ordered) {
-    if (r.location) {
-      const moved = await movementIssue(tx, r.location, i);
-      if (moved) issues.push(moved);
+  const readings = result.readings.map((r): ReadingOutcome => {
+    const sensor = sensorOutcomes.get(r.timestamp) ?? "dropped";
+    const location = locationOutcomes.get(r.timestamp) ?? "dropped";
+    for (const [scope, outcome] of [["sensor", sensor], ["location", location]] as const) {
+      if (outcome !== "conflict") continue;
+      issues.push({
+        code: "READING_ALREADY_EXISTS",
+        severity: "warning",
+        scope,
+        field: "timestamp",
+        message: `Another delivery already stored a different ${scope} reading for this device and time; the first one is kept`,
+        reading_index: r.index,
+      });
     }
-    const sensorOutcome: WriteOutcome = r.sensor
-      ? await writeSensor(tx, r.sensor, r, eventId, shipmentId, flagsFor(issues, "sensor", i), adapter.transformVersion)
-      : "dropped";
-    const locationOutcome: WriteOutcome = r.location
-      ? await writeLocation(tx, r.location, eventId, shipmentId, flagsFor(issues, "location", i), adapter.transformVersion)
-      : "dropped";
-
-    for (const [kind, outcome] of [
-      ["sensor", sensorOutcome],
-      ["location", locationOutcome],
-    ] as const) {
-      if (outcome === "conflict") {
-        issues.push({
-          code: "READING_ALREADY_EXISTS",
-          severity: "warning",
-          scope: kind,
-          field: "timestamp",
-          message: `A ${kind} reading for this device and timestamp already exists from another delivery; the first one received is kept`,
-          reading_index: i,
-        });
-      }
-    }
-
-    outcomes[i] = {
+    return {
+      index: r.index,
       timestamp: r.timestamp,
-      sensor: { stored: STORED.includes(sensorOutcome), outcome: sensorOutcome, data: r.sensor },
-      location: { stored: STORED.includes(locationOutcome), outcome: locationOutcome, data: r.location },
+      sensor: { stored: STORED.includes(sensor), outcome: sensor, data: r.sensor },
+      location: { stored: STORED.includes(location), outcome: location, data: r.location },
     };
-  }
+  });
 
-  const anyStored = outcomes.some((o) => o.sensor.stored || o.location.stored);
-  const status: IngestStatus = anyStored ? result.status : "duplicate";
-  return { status, readings: outcomes, issues };
+  await upsertDevice(tx, adapter, result);
+  await upsertShipment(tx, result);
+
+  const outcomes = readings.flatMap((r) => [r.sensor.outcome, r.location.outcome]);
+  const status: IngestStatus = outcomes.some((o) => STORED.includes(o))
+    ? result.status
+    : outcomes.includes("conflict")
+      ? "conflict"
+      : "duplicate";
+  return { status, readings, issues };
 }
 
-/** Summary columns kept on ingest_events for filtering. */
-export function eventSummary(result: AdapterResult) {
-  const ts = result.readings.map((r) => r.timestamp);
+async function uniqueHardwareIdForName(tx: Sql, adapter: ProviderAdapter, raw: unknown): Promise<string | null> {
+  const name = adapter.identityLookup?.(raw);
+  if (!name) return null;
+  const matches = await tx<{ device_imei: string }[]>`
+    select device_imei from devices where provider = ${adapter.provider} and device_name = ${name} limit 2
+  `;
+  return matches.length === 1 ? matches[0].device_imei : null;
+}
+
+export async function runAdapter(tx: Sql, adapter: ProviderAdapter, raw: unknown, now: number): Promise<AdapterResult> {
+  const resolvedHardwareId = await uniqueHardwareIdForName(tx, adapter, raw);
+  return enforceContract(adapter, adapter.transform(raw, { now, resolvedHardwareId }));
+}
+
+export function eventColumns(tx: Sql, adapter: ProviderAdapter, result: AdapterResult, persisted: Persisted) {
+  const times = result.readings.map((r) => r.timestamp);
   return {
+    status: persisted.status,
+    issues: tx.json(persisted.issues as never),
+    transform_version: adapter.transformVersion,
     device_imei: result.device.hardware_id,
     device_name: result.device.device_id,
     account_id: result.device.account_id,
     shipment_id: result.shipment?.shipment_id ?? null,
-    reading_at: ts.length ? new Date(Math.max(...ts)) : null,
+    reading_at: times.length ? new Date(Math.max(...times)) : null,
   };
 }
 
-/** Run the adapter (with device-registry lookup) and the contract guard. */
-export async function runAdapter(tx: Tx, adapter: ProviderAdapter, raw: unknown, now: number): Promise<AdapterResult> {
-  const resolvedHardwareId = await resolveHardwareId(tx, adapter, raw);
-  return enforceContract(adapter, adapter.transform(raw, { now, resolvedHardwareId }));
+function isDataError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  return typeof code === "string" && (code.startsWith("22") || code === "23514");
 }
 
-/* ---------------------------------- entry --------------------------------- */
-
-/**
- * Process one delivery end to end in a single transaction:
- *   1. serialize on (provider, payload hash) and short-circuit exact replays
- *   2. adapter transform (+ device-registry lookup) and PAXAFE contract guard
- *   3. persist the raw event, device, shipment and readings
- * Rejected payloads are still persisted (status = rejected): nothing a partner
- * sends is silently lost, and it can be reprocessed later.
- */
 export async function ingestPayload(sql: Sql, adapter: ProviderAdapter, raw: unknown, ctx: IngestContext): Promise<IngestResponse> {
   const started = Date.now();
   const hash = payloadHash(raw);
-  const eventId = randomUUID();
-  const base = { request_id: ctx.requestId, event_id: eventId, provider: adapter.provider };
+  const id = randomUUID();
+  const base = { request_id: ctx.requestId, event_id: id, provider: adapter.provider };
+  const identity = { id, request_id: ctx.requestId, api_client_id: ctx.apiClientId, provider: adapter.provider, payload_sha256: hash };
 
-  return sql.begin(async (transaction) => {
-    const tx = transaction as unknown as Tx;
-    // Concurrent identical deliveries queue here instead of racing.
-    await tx`select pg_advisory_xact_lock(hashtextextended(${`${adapter.provider}:${hash}`}, 0))`;
-
-    const [prior] = await tx<{ id: string }[]>`
-      select id from ingest_events
-      where provider = ${adapter.provider} and payload_sha256 = ${hash} and status in ('accepted', 'partial')
-      order by received_at
-      limit 1
-    `;
-    if (prior) {
-      await tx`
-        insert into ingest_events (id, request_id, api_client_id, provider, payload_sha256, status, duplicate_of, processing_ms)
-        values (${eventId}, ${ctx.requestId}, ${ctx.apiClientId}, ${adapter.provider}, ${hash}, 'duplicate', ${prior.id}, ${Date.now() - started})
+  try {
+    return await inTransaction(sql, async (tx): Promise<IngestResponse> => {
+      // Identical deliveries racing each other queue here, so exactly one of them is processed.
+      await tx`select pg_advisory_xact_lock(hashtextextended(${`${adapter.provider}:${hash}`}, 0))`;
+      const [prior] = await tx<{ id: string }[]>`
+        select id from ingest_events
+        where provider = ${adapter.provider} and payload_sha256 = ${hash} and status in ('accepted', 'partial')
+        order by received_at limit 1
       `;
-      return { ...base, status: "duplicate", duplicate_of: prior.id, readings: [], issues: [] } satisfies IngestResponse;
-    }
+      if (prior) {
+        await tx`insert into ingest_events ${tx({ ...identity, status: "duplicate", duplicate_of: prior.id, processing_ms: Date.now() - started })}`;
+        return { ...base, status: "duplicate", duplicate_of: prior.id, readings: [], issues: [] };
+      }
 
-    const result = await runAdapter(tx, adapter, raw, ctx.now ?? Date.now());
-    const summary = eventSummary(result);
-
-    // Insert first (readings reference it), finalize status at the end.
-    await tx`
-      insert into ingest_events (
-        id, request_id, api_client_id, provider, payload_sha256, raw_payload, status, transform_version,
-        device_imei, device_name, account_id, shipment_id, reading_at, issues
-      ) values (
-        ${eventId}, ${ctx.requestId}, ${ctx.apiClientId}, ${adapter.provider}, ${hash}, ${tx.json(raw as never)},
-        'processing', ${adapter.transformVersion}, ${summary.device_imei}, ${summary.device_name}, ${summary.account_id},
-        ${summary.shipment_id}, ${summary.reading_at}, '[]'::jsonb
-      )
-    `;
-
-    const persisted = await persistResult(tx, adapter, result, eventId);
-
-    await tx`
-      update ingest_events
-      set status = ${persisted.status}, issues = ${tx.json(persisted.issues as never)}, processing_ms = ${Date.now() - started}
-      where id = ${eventId}
-    `;
-    return { ...base, status: persisted.status, readings: persisted.readings, issues: persisted.issues } satisfies IngestResponse;
-  }) as Promise<IngestResponse>;
+      const result = await runAdapter(tx, adapter, raw, ctx.now ?? Date.now());
+      const persisted = await persistResult(tx, adapter, result, id);
+      await tx`insert into ingest_events ${tx({
+        ...identity,
+        ...eventColumns(tx, adapter, result, persisted),
+        raw_payload: tx.json(raw as never),
+        processing_ms: Date.now() - started,
+      })}`;
+      return { ...base, status: persisted.status, readings: persisted.readings, issues: persisted.issues };
+    });
+  } catch (err) {
+    if (!isDataError(err)) throw err;
+    const issues: Issue[] = [
+      { code: "UNSTORABLE_VALUE", severity: "error", scope: "payload", field: "$", message: `The database refused a value: ${(err as Error).message}` },
+    ];
+    await sql`insert into ingest_events ${sql({ ...identity, status: "rejected", raw_payload: sql.json(raw as never), issues: sql.json(issues as never) })}`;
+    return { ...base, status: "rejected", readings: [], issues };
+  }
 }
 
-/** Bodies that are not valid JSON are still logged, so partner integration bugs are diagnosable. */
-export async function recordUnparseableBody(
-  sql: Sql,
-  provider: string,
-  body: string,
-  ctx: IngestContext,
-  message: string,
-): Promise<string> {
+export async function recordUnparseableBody(sql: Sql, provider: string, body: string, ctx: IngestContext, message: string): Promise<string> {
   const id = randomUUID();
   const issues: Issue[] = [{ code: "INVALID_PAYLOAD", severity: "error", scope: "payload", field: "$", message }];
-  await sql`
-    insert into ingest_events (id, request_id, api_client_id, provider, raw_body, status, issues)
-    values (${id}, ${ctx.requestId}, ${ctx.apiClientId}, ${provider}, ${body.slice(0, 65_536)}, 'rejected', ${sql.json(issues as never)})
-  `;
+  await sql`insert into ingest_events ${sql({
+    id,
+    request_id: ctx.requestId,
+    api_client_id: ctx.apiClientId,
+    provider,
+    raw_body: body.slice(0, 65_536).replaceAll("\0", "\\u0000"),
+    status: "rejected",
+    issues: sql.json(issues as never),
+  })}`;
   return id;
 }

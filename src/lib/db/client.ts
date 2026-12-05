@@ -2,32 +2,29 @@ import postgres from "postgres";
 
 export type Sql = postgres.Sql;
 
-let sql: Sql | undefined;
+const LOCAL_HOST = /@(localhost|127\.0\.0\.1|host\.docker\.internal|postgres)[:/]/;
 
-function isLocal(url: string) {
-  return /@(localhost|127\.0\.0\.1|host\.docker\.internal|postgres)[:/]/.test(url);
+export function connect(url: string, options: postgres.Options<Record<string, never>> = {}): Sql {
+  return postgres(url, {
+    // Supabase's transaction pooler (port 6543) cannot hold prepared statements.
+    prepare: false,
+    ssl: LOCAL_HOST.test(url) ? false : "require",
+    onnotice: () => {},
+    ...options,
+  });
 }
 
-/**
- * Lazily created, module-scoped pool, reused across invocations of a warm
- * serverless instance.
- *
- * On Vercel, DATABASE_URL should point at Supabase's transaction pooler
- * (port 6543). Many short-lived function instances then share a small number
- * of real Postgres connections. Transaction pooling does not support
- * prepared statements, hence prepare: false.
- */
+let pool: Sql | undefined;
+
 export function getSql(): Sql {
-  if (sql) return sql;
+  if (pool) return pool;
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL is not set");
-  sql = postgres(url, {
-    prepare: false,
-    max: Number(process.env.DB_POOL_MAX ?? 3),
-    idle_timeout: 20,
-    connect_timeout: 10,
-    ssl: isLocal(url) ? false : "require",
-    onnotice: () => {},
-  });
-  return sql;
+  pool = connect(url, { max: Number(process.env.DB_POOL_MAX ?? 3), idle_timeout: 20, connect_timeout: 10 });
+  return pool;
+}
+
+export async function inTransaction<T>(sql: Sql, work: (tx: Sql) => Promise<T>): Promise<T> {
+  // postgres.js types the transaction handle without its call signature; at runtime it is a full Sql.
+  return sql.begin((tx) => work(tx as unknown as Sql)) as Promise<T>;
 }

@@ -125,8 +125,19 @@ describe("POST /api/webhook/tive", () => {
     expect(res.status).toBe(207);
     const body = await res.json();
     expect(body.count).toBe(13);
-    expect(body.summary).toEqual({ accepted: 9, duplicate: 3, rejected: 1 });
+    expect(body.summary).toEqual({ accepted: 9, conflict: 3, rejected: 1 });
     expect(body.results.map((r: { status: string }) => r.status)).toHaveLength(13);
+  });
+
+  it("400s JSON that is nested too deep or contains U+0000, instead of failing with 503", async () => {
+    const deep = "[".repeat(5000) + "]".repeat(5000);
+    expect((await post(deep)).status).toBe(400);
+    const withNul = JSON.stringify({ ...sample("Minimal Data Payload"), Note: "a\u0000b" });
+    expect((await post(withNul)).status).toBe(400);
+  });
+
+  it("401s an unknown provider without a key, so the provider list is not public", async () => {
+    expect((await post(sample("Minimal Data Payload"), { "x-api-key": "nope" }, "acme")).status).toBe(401);
   });
 
   it("400s an empty or oversized batch", async () => {
@@ -178,7 +189,7 @@ describe("read endpoints", () => {
     const accepted = all.events.find((e: { status: string }) => e.status === "accepted");
     const detail = await (await getEvent(get(`/events/${accepted.id}`), { params: Promise.resolve({ id: accepted.id }) })).json();
     expect(detail.sensor).toHaveLength(1);
-    expect(detail.sensor[0]).toMatchObject({ device_id: "A571992", _probe_temperature: 9.94, _transform_version: "tive@1" });
+    expect(detail.sensor[0]).toMatchObject({ device_id: "A571992", _probe_temperature: 9.94, _transform_version: "tive@2" });
     expect(detail.sensor[0]._extras).toMatchObject({ cellular_signal_strength: "Poor", battery_estimation: "N/A" });
     expect(detail.location[0].address.locality).toBe("Bronx");
     expect(detail.event.raw_payload.DeviceName).toBe("A571992");
@@ -192,6 +203,40 @@ describe("read endpoints", () => {
 
   it("requires auth on reads", async () => {
     expect((await getEvents(get("/events", "bad"))).status).toBe(401);
+  });
+
+  it("requires a device or shipment filter on readings", async () => {
+    expect((await getReadings(get("/readings?provider=Tive"))).status).toBe(400);
+  });
+
+  it("only shows data from providers the key is scoped to", async () => {
+    await sql`update api_clients set allowed_providers = '{Tive,Elpro}'`;
+    const upload = {
+      loggerSerial: "EP12345678",
+      channels: [{ id: 1, measurand: "temperature", unit: "°C" }],
+      series: { start: "2025-02-10T08:00:00+01:00", intervalSeconds: 900, values: [[5.1]] },
+    };
+    const { event_id } = await (await post(upload, {}, "elpro")).json();
+    await sql`update api_clients set allowed_providers = '{Tive}'`;
+
+    expect((await (await getEvents(get("/events"))).json()).events).toHaveLength(0);
+    expect((await getEvent(get(`/events/${event_id}`), { params: Promise.resolve({ id: event_id }) })).status).toBe(404);
+    expect((await (await getReadings(get("/readings?device_imei=EP12345678"))).json()).sensor).toHaveLength(0);
+  });
+
+  it("pages through events with an exact cursor", async () => {
+    for (const s of samples.payloads.slice(0, 5)) await post(s.payload);
+    const seen: string[] = [];
+    let cursor: string | null = "";
+    while (cursor !== null) {
+      const page: { events: { id: string }[]; next_cursor: string | null } = await (
+        await getEvents(get(`/events?limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`))
+      ).json();
+      seen.push(...page.events.map((e) => e.id));
+      cursor = page.next_cursor;
+    }
+    expect(new Set(seen).size).toBe(5);
+    expect((await getEvents(get("/events?cursor=yesterday"))).status).toBe(400);
   });
 
   it("returns stored readings by device and time window", async () => {

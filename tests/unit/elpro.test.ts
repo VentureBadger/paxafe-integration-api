@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { transformElpro } from "@/lib/providers/elpro";
-import { validateContract } from "@/lib/transform/contract";
+import { contractErrors } from "@/lib/transform/contract";
 import { elproUpload, ELPRO_START_MS } from "../fixtures/elpro";
 
 const NOW = Date.UTC(2026, 0, 1);
@@ -51,8 +51,8 @@ describe("Elpro (illustrative) adapter", () => {
 
   it("produces records that satisfy the PAXAFE schemas", () => {
     for (const x of r.readings) {
-      if (x.sensor) expect(validateContract("sensor", x.sensor).errors).toEqual([]);
-      if (x.location) expect(validateContract("location", x.location).errors).toEqual([]);
+      if (x.sensor) expect(contractErrors("sensor", x.sensor)).toEqual([]);
+      if (x.location) expect(contractErrors("location", x.location)).toEqual([]);
     }
   });
 
@@ -63,7 +63,8 @@ describe("Elpro (illustrative) adapter", () => {
   it.each([
     [{ loggerSerial: undefined }, "MISSING_DEVICE_IMEI"],
     [{ loggerSerial: "ab" }, "INVALID_DEVICE_IMEI"],
-    [series([[41]], { start: "2025-02-10T08:00:00" }), "INVALID_TIMESTAMP"], // no offset: ambiguous
+    [series([[41]], { start: "2025-02-10T08:00:00" }), "INVALID_TIMESTAMP"],
+    [series([[41]], { start: "2025-02-30T08:00:00Z" }), "INVALID_TIMESTAMP"],
     [series([[41]], { intervalSeconds: 0 }), "INVALID_SERIES"],
     [series([]), "INVALID_SERIES"],
     [series(Array(2001).fill([41, 45, 5])), "INVALID_SERIES"],
@@ -93,7 +94,7 @@ describe("Elpro (illustrative) adapter", () => {
     const start = new Date(NOW + 23 * 3_600_000).toISOString();
     const out = run({ uploadLocation: null, ...series([[41, 45, 5], [41, 45, 5], [41, 45, 5], [41, 45, 5], [41, 45, 5], [41, 45, 5], [41, 45, 5]], { start, intervalSeconds: 3600 }) });
     expect(out.status).toBe("partial");
-    expect(out.readings).toHaveLength(2); // +23h and +24h survive
+    expect(out.readings.map((x) => x.timestamp - NOW)).toEqual([23 * 3_600_000, 24 * 3_600_000]);
   });
 
   it("ignores unknown channels and units but keeps the rest", () => {
@@ -107,6 +108,20 @@ describe("Elpro (illustrative) adapter", () => {
     });
     expect(out.readings[0].sensor).toMatchObject({ temperature: 5, humidity: null });
     expect(codes(out).filter((c) => c === "UNKNOWN_CHANNEL")).toHaveLength(2);
+  });
+
+  it("tags each issue with the row it came from, even after earlier rows were dropped", () => {
+    const out = run({ uploadLocation: null, ...series([[41, 45], [5], [41, 45, 5], [327.67, 45, 5]]) });
+    expect(out.readings.map((x) => x.index)).toEqual([2, 3]);
+    expect(out.issues.filter((i) => i.code === "INVALID_SERIES").map((i) => i.reading_index)).toEqual([0, 1]);
+    expect(out.issues.find((i) => i.code === "SENSOR_SENTINEL_VALUE")).toMatchObject({ reading_index: 3 });
+  });
+
+  it("drops an upload fix whose time is in the future without touching the readings", () => {
+    const out = run({ uploadedAt: "2099-01-01T00:00:00Z" });
+    expect(out.status).toBe("partial");
+    expect(out.readings.every((x) => x.location === null)).toBe(true);
+    expect(codes(out)).toContain("TIMESTAMP_IN_FUTURE");
   });
 
   it("drops an invalid upload fix but keeps every sensor reading", () => {
