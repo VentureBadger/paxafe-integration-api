@@ -4,7 +4,7 @@ import samples from "../fixtures/sample-tive-payloads.json";
 import { connect, resetDatabase, TEST_DATABASE_URL } from "./db";
 
 process.env.DATABASE_URL = TEST_DATABASE_URL;
-const { POST } = await import("@/app/api/webhook/tive/route");
+const { POST: webhook } = await import("@/app/api/webhook/[provider]/route");
 const { GET: getEvents } = await import("@/app/api/events/route");
 const { GET: getEvent } = await import("@/app/api/events/[id]/route");
 const { GET: getReadings } = await import("@/app/api/readings/route");
@@ -16,13 +16,16 @@ const KEY = "pxf_test_key_0123456789";
 const BASE = "http://localhost/api";
 const sample = (name: string) => samples.payloads.find((p) => p.name === name)!.payload;
 
-function post(body: unknown, headers: Record<string, string> = {}) {
-  return POST(
-    new Request(`${BASE}/webhook/tive`, {
+const params = (provider: string) => ({ params: Promise.resolve({ provider }) });
+
+function post(body: unknown, headers: Record<string, string> = {}, provider = "tive") {
+  return webhook(
+    new Request(`${BASE}/webhook/${provider}`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": KEY, ...headers },
       body: typeof body === "string" ? body : JSON.stringify(body),
     }),
+    params(provider),
   );
 }
 const get = (path: string, key = KEY) => new Request(`${BASE}${path}`, { headers: { "x-api-key": key } });
@@ -32,7 +35,7 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   await sql`truncate ingest_events, sensor_readings, location_readings, devices, shipments, api_clients cascade`;
-  await sql`insert into api_clients (name, key_prefix, key_hash) values ('test', ${KEY.slice(0, 8)}, ${hashApiKey(KEY)})`;
+  await sql`insert into api_clients (name, key_prefix, key_hash, allowed_providers) values ('test', ${KEY.slice(0, 8)}, ${hashApiKey(KEY)}, '{Tive}')`;
 });
 afterAll(async () => {
   await sql.end();
@@ -47,8 +50,14 @@ describe("POST /api/webhook/tive", () => {
     const body = await res.json();
     expect(body).toMatchObject({
       status: "accepted",
-      sensor: { stored: true, data: { device_id: "A571992", temperature: 10.08 } },
-      location: { stored: true, data: { location_source: "WiFi", location_accuracy_category: "High" } },
+      provider: "Tive",
+      readings: [
+        {
+          timestamp: 1739215646000,
+          sensor: { stored: true, outcome: "inserted", data: { device_id: "A571992", temperature: 10.08 } },
+          location: { stored: true, outcome: "inserted", data: { location_source: "WiFi", location_accuracy_category: "High" } },
+        },
+      ],
     });
   });
 
@@ -66,12 +75,13 @@ describe("POST /api/webhook/tive", () => {
     ["missing", {}],
     ["wrong", { "x-api-key": "pxf_nope" }],
   ])("401s on a %s API key", async (_label, headers) => {
-    const res = await POST(
+    const res = await webhook(
       new Request(`${BASE}/webhook/tive`, {
         method: "POST",
         headers: { "content-type": "application/json", ...headers },
         body: JSON.stringify(sample("GPS Location Shipment")),
       }),
+      params("tive"),
     );
     expect(res.status).toBe(401);
     const [{ count }] = await sql`select count(*)::int from ingest_events`;
@@ -125,6 +135,35 @@ describe("POST /api/webhook/tive", () => {
   });
 });
 
+describe("provider routing", () => {
+  it("404s an unknown provider and lists the known ones", async () => {
+    const res = await post(sample("GPS Location Shipment"), {}, "acme");
+    expect(res.status).toBe(404);
+    expect((await res.json()).providers).toEqual(["tive", "elpro"]);
+  });
+
+  it("403s when the key is not scoped to the provider", async () => {
+    const res = await post({ loggerSerial: "EP12345678" }, {}, "elpro");
+    expect(res.status).toBe(403);
+    const [{ count }] = await sql`select count(*)::int from ingest_events`;
+    expect(count).toBe(0);
+  });
+
+  it("accepts the provider once the key is scoped to it", async () => {
+    await sql`update api_clients set allowed_providers = '{Tive,Elpro}'`;
+    const upload = {
+      loggerSerial: "EP12345678",
+      channels: [{ id: 1, measurand: "temperature", unit: "°C" }],
+      series: { start: "2025-02-10T08:00:00+01:00", intervalSeconds: 900, values: [[5.1], [5.3]] },
+    };
+    const res = await post(upload, {}, "elpro");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ provider: "Elpro", status: "accepted" });
+    expect(body.readings).toHaveLength(2);
+  });
+});
+
 describe("read endpoints", () => {
   it("lists events, filters by status, and returns one event with its records", async () => {
     await post(sample("Standard Temperature Shipment"));
@@ -138,8 +177,10 @@ describe("read endpoints", () => {
 
     const accepted = all.events.find((e: { status: string }) => e.status === "accepted");
     const detail = await (await getEvent(get(`/events/${accepted.id}`), { params: Promise.resolve({ id: accepted.id }) })).json();
-    expect(detail.sensor).toMatchObject({ device_id: "A571992", _probe_temperature: 9.94 });
-    expect(detail.location.address.locality).toBe("Bronx");
+    expect(detail.sensor).toHaveLength(1);
+    expect(detail.sensor[0]).toMatchObject({ device_id: "A571992", _probe_temperature: 9.94, _transform_version: "tive@1" });
+    expect(detail.sensor[0]._extras).toMatchObject({ cellular_signal_strength: "Poor", battery_estimation: "N/A" });
+    expect(detail.location[0].address.locality).toBe("Bronx");
     expect(detail.event.raw_payload.DeviceName).toBe("A571992");
   });
 

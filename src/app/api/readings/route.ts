@@ -10,7 +10,7 @@ function parseTime(v: string | null): Date | null | "invalid" {
 }
 
 /**
- * GET /api/readings?device_imei=|device_id=|shipment_id=&from=&to=&limit=
+ * GET /api/readings?device_imei=|device_id=|shipment_id=&provider=&from=&to=&limit=
  * Normalized PAXAFE records (exactly as validated and stored), newest first.
  * from/to accept epoch ms or ISO timestamps.
  */
@@ -24,6 +24,7 @@ export async function GET(req: Request) {
   const imei = p.get("device_imei");
   const deviceId = p.get("device_id");
   const shipmentId = p.get("shipment_id");
+  const provider = p.get("provider");
   const from = parseTime(p.get("from"));
   const to = parseTime(p.get("to"));
   if (from === "invalid" || to === "invalid") {
@@ -36,6 +37,7 @@ export async function GET(req: Request) {
       ${imei ? sql`and device_imei = ${imei}` : sql``}
       ${deviceId ? sql`and device_id = ${deviceId}` : sql``}
       ${shipmentId ? sql`and shipment_id = ${shipmentId}` : sql``}
+      ${provider ? sql`and provider = ${provider}` : sql``}
       ${from ? sql`and recorded_at >= ${from}` : sql``}
       ${to ? sql`and recorded_at <= ${to}` : sql``}
   `;

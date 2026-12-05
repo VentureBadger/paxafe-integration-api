@@ -1,9 +1,11 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { ingestTivePayload, payloadHash } from "@/lib/ingest";
+import { ingestPayload, payloadHash } from "@/lib/ingest";
+import { tiveAdapter } from "@/lib/providers/tive";
 import samples from "../fixtures/sample-tive-payloads.json";
 import { connect, resetDatabase } from "./db";
 
 const sql = connect();
+const ingest = (raw: unknown, c: ReturnType<typeof ctx>) => ingestPayload(sql, tiveAdapter, raw, c);
 const NOW = Date.UTC(2026, 0, 1);
 let n = 0;
 const ctx = () => ({ requestId: `test-${++n}`, apiClientId: null, now: NOW });
@@ -21,7 +23,7 @@ describe("replaying every sample in file order", () => {
   it("produces the expected outcome for each delivery", async () => {
     const outcomes: Record<string, { status: string; codes: string[] }> = {};
     for (const s of samples.payloads) {
-      const r = await ingestTivePayload(sql, s.payload, ctx());
+      const r = await ingest(s.payload, ctx());
       outcomes[s.name] = { status: r.status, codes: codes(r.issues) };
     }
 
@@ -79,10 +81,10 @@ describe("replaying every sample in file order", () => {
 describe("idempotency", () => {
   it("short-circuits an exact replay and links it to the original event", async () => {
     const payload = sample("GPS Location Shipment");
-    const first = await ingestTivePayload(sql, payload, ctx());
+    const first = await ingest(payload, ctx());
     // Same content, different key order: still the same delivery.
     const reordered = Object.fromEntries(Object.entries(payload).reverse());
-    const replay = await ingestTivePayload(sql, reordered, ctx());
+    const replay = await ingest(reordered, ctx());
     expect(payloadHash(reordered)).toBe(payloadHash(payload));
     expect(replay).toMatchObject({ status: "duplicate", duplicate_of: first.event_id });
     const [{ count }] = await sql`select count(*)::int from sensor_readings`;
@@ -91,7 +93,7 @@ describe("idempotency", () => {
 
   it("serializes concurrent identical deliveries", async () => {
     const payload = sample("Clinical Supply Shipment");
-    const results = await Promise.all(Array.from({ length: 5 }, () => ingestTivePayload(sql, payload, ctx())));
+    const results = await Promise.all(Array.from({ length: 5 }, () => ingest(payload, ctx())));
     expect(results.filter((r) => r.status === "accepted")).toHaveLength(1);
     expect(results.filter((r) => r.status === "duplicate")).toHaveLength(4);
   });
@@ -99,12 +101,12 @@ describe("idempotency", () => {
   it("re-processes a previously rejected payload (it may be resolvable now)", async () => {
     const nameOnly = sample("Device Name Only");
     nameOnly.EntryTimeEpoch = 1739300000000;
-    expect((await ingestTivePayload(sql, nameOnly, ctx())).status).toBe("rejected");
+    expect((await ingest(nameOnly, ctx())).status).toBe("rejected");
 
-    await ingestTivePayload(sql, sample("Standard Temperature Shipment"), ctx()); // registers A571992
-    const retry = await ingestTivePayload(sql, nameOnly, ctx());
+    await ingest(sample("Standard Temperature Shipment"), ctx()); // registers A571992
+    const retry = await ingest(nameOnly, ctx());
     expect(retry.status).toBe("accepted");
-    expect(retry.sensor.data?.device_imei).toBe("863257063350583");
+    expect(retry.readings[0].sensor.data?.device_imei).toBe("863257063350583");
   });
 });
 
@@ -112,18 +114,18 @@ describe("device registry", () => {
   it("refuses to resolve a DeviceName shared by two IMEIs", async () => {
     const a = sample("Minimal Data Payload");
     const b = { ...sample("Minimal Data Payload"), DeviceId: "866088073468999", EntryTimeEpoch: 1739474847000 };
-    await ingestTivePayload(sql, a, ctx());
-    await ingestTivePayload(sql, b, ctx());
+    await ingest(a, ctx());
+    await ingest(b, ctx());
     const nameOnly = { DeviceName: "D456789", EntryTimeEpoch: 1739474900000, Temperature: { Celsius: 3 }, Location: { Latitude: 1, Longitude: 1 } };
-    const r = await ingestTivePayload(sql, nameOnly, ctx());
+    const r = await ingest(nameOnly, ctx());
     expect(r.status).toBe("rejected");
   });
 
   it("only lets a newer reading rename a device", async () => {
     const newer = { ...sample("Minimal Data Payload"), DeviceName: "RENAMED", EntryTimeEpoch: 1739474900000 };
     const older = { ...sample("Minimal Data Payload"), DeviceName: "STALE", EntryTimeEpoch: 1739474000000 };
-    await ingestTivePayload(sql, newer, ctx());
-    await ingestTivePayload(sql, older, ctx());
+    await ingest(newer, ctx());
+    await ingest(older, ctx());
     const [device] = await sql`select device_name from devices where device_imei = '866088073468442'`;
     expect(device.device_name).toBe("RENAMED");
   });
@@ -132,7 +134,7 @@ describe("device registry", () => {
 describe("transactional safety", () => {
   it("rolls back everything if a statement fails mid-ingest", async () => {
     await sql`alter table location_readings add constraint test_fail check (latitude < 0)`;
-    await expect(ingestTivePayload(sql, sample("GPS Location Shipment"), ctx())).rejects.toThrow();
+    await expect(ingest(sample("GPS Location Shipment"), ctx())).rejects.toThrow();
     const [{ events }] = await sql`select count(*)::int as events from ingest_events`;
     const [{ sensors }] = await sql`select count(*)::int as sensors from sensor_readings`;
     expect({ events, sensors }).toEqual({ events: 0, sensors: 0 });

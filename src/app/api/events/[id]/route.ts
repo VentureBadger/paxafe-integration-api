@@ -5,7 +5,7 @@ export const dynamic = "force-dynamic";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** GET /api/events/:id - one ingestion event with its raw payload and the PAXAFE records it produced. */
+/** GET /api/events/:id - one delivery with its raw payload and every PAXAFE record it produced. */
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const requestId = requestIdFrom(req);
   const auth = await withAuth(req, requestId);
@@ -18,18 +18,28 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   try {
     const [event] = await sql`
       select id, received_at, request_id, status, device_imei, device_name, account_id, shipment_id,
-             reading_at, issues, duplicate_of, processing_ms, raw_payload, raw_body
+             reading_at, issues, duplicate_of, processing_ms, transform_version, reprocessed_at, provider, raw_payload, raw_body
       from ingest_events where id = ${id}
     `;
     if (!event) return problem(404, "not_found", "No such event", requestId);
-    const [sensor] = await sql`select px_payload, quality_flags, probe_temperature_c from sensor_readings where event_id = ${id}`;
-    const [location] = await sql`select px_payload, quality_flags from location_readings where event_id = ${id}`;
+    const sensor = await sql`
+      select px_payload, quality_flags, probe_temperature_c, extras, transform_version
+      from sensor_readings where event_id = ${id} order by recorded_at`;
+    const location = await sql`
+      select px_payload, quality_flags, transform_version
+      from location_readings where event_id = ${id} order by recorded_at`;
     return json(
       {
         request_id: requestId,
         event,
-        sensor: sensor ? { ...sensor.px_payload, _quality_flags: sensor.quality_flags, _probe_temperature: sensor.probe_temperature_c === null ? null : Number(sensor.probe_temperature_c) } : null,
-        location: location ? { ...location.px_payload, _quality_flags: location.quality_flags } : null,
+        sensor: sensor.map((r) => ({
+          ...r.px_payload,
+          _quality_flags: r.quality_flags,
+          _probe_temperature: r.probe_temperature_c === null ? null : Number(r.probe_temperature_c),
+          _extras: r.extras,
+          _transform_version: r.transform_version,
+        })),
+        location: location.map((r) => ({ ...r.px_payload, _quality_flags: r.quality_flags, _transform_version: r.transform_version })),
       },
       200,
       requestId,

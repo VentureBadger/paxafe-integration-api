@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 const STATUSES = new Set(["accepted", "partial", "duplicate", "rejected"]);
 
 /**
- * GET /api/events?status=rejected&device_imei=...&limit=50&before=<iso>
+ * GET /api/events?status=rejected&provider=Tive&device_imei=...&limit=50&before=<iso>
  * Ingestion log, newest first. Keyset-paginated on received_at via `before`.
  */
 export async function GET(req: Request) {
@@ -26,15 +26,17 @@ export async function GET(req: Request) {
     return problem(400, "invalid_parameter", "before must be an ISO timestamp", requestId);
   }
   const imei = params.get("device_imei");
+  const provider = params.get("provider");
 
   try {
     const rows = await sql`
-      select id, received_at, request_id, status, device_imei, device_name, shipment_id,
+      select id, received_at, request_id, provider, status, device_imei, device_name, shipment_id,
              reading_at, issues, duplicate_of, processing_ms
       from ingest_events
       where true
         ${status ? sql`and status = ${status}` : sql``}
         ${imei ? sql`and device_imei = ${imei}` : sql``}
+        ${provider ? sql`and provider = ${provider}` : sql``}
         ${before ? sql`and received_at < ${new Date(before)}` : sql``}
       order by received_at desc
       limit ${limit}

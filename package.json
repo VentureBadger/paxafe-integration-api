@@ -13,7 +13,8 @@
     "test:watch": "vitest",
     "db:up": "docker compose up -d --wait",
     "db:migrate": "tsx --env-file-if-exists=.env scripts/migrate.ts",
-    "apikey:create": "tsx --env-file-if-exists=.env scripts/create-api-key.ts"
+    "apikey:create": "tsx --env-file-if-exists=.env scripts/create-api-key.ts",
+    "reprocess": "tsx --env-file-if-exists=.env scripts/reprocess.ts"
   },
   "dependencies": {
     "ajv": "^8.20.0",

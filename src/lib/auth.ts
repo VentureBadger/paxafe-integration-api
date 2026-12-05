@@ -25,6 +25,8 @@ export interface ApiClient {
   id: string;
   name: string;
   key_prefix: string;
+  /** PAXAFE provider names this key may post as (e.g. ["Tive"]). */
+  allowed_providers: string[];
 }
 
 /**
@@ -35,7 +37,7 @@ export async function authenticate(sql: Sql, headers: Headers): Promise<ApiClien
   const key = extractApiKey(headers);
   if (!key || key.length > 200) return null;
   const rows = await sql<ApiClient[]>`
-    select id, name, key_prefix
+    select id, name, key_prefix, allowed_providers
     from api_clients
     where key_hash = ${hashApiKey(key)} and is_active and revoked_at is null
   `;

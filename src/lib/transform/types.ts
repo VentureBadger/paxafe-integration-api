@@ -4,6 +4,12 @@
  * against them at runtime (see contract.ts) before it is persisted.
  */
 
+/** Enumerations from px-sensor-schema.json / px-location-schema.json. */
+export const PX_PROVIDERS = ["Paxafe", "Tive", "TagnTrac", "Others", "Elpro", "kn", "peli", "tempmate"] as const;
+export type PxProvider = (typeof PX_PROVIDERS)[number];
+export type PxDeviceType = "Passive" | "Active" | "ELD" | "AIS" | "ADS";
+
+/** Tive constants (kept here for the Tive transform). */
 export const PROVIDER = "Tive" as const;
 export const DEVICE_TYPE = "Active" as const;
 
@@ -18,8 +24,8 @@ export interface PxSensor {
   device_id: string;
   device_imei: string;
   timestamp: number;
-  provider: typeof PROVIDER;
-  type: typeof DEVICE_TYPE;
+  provider: PxProvider;
+  type: PxDeviceType;
   temperature: number | null;
   humidity: number | null;
   light_level: number | null;
@@ -43,8 +49,8 @@ export interface PxLocation {
   device_id: string;
   device_imei: string;
   timestamp: number;
-  provider: typeof PROVIDER;
-  type: typeof DEVICE_TYPE;
+  provider: PxProvider;
+  type: PxDeviceType;
   latitude: number;
   longitude: number;
   altitude: number | null;
@@ -97,7 +103,9 @@ export type IssueCode =
   | "SHIPMENT_DEVICE_MISMATCH"
   | "IMPLAUSIBLE_MOVEMENT"
   | "READING_ALREADY_EXISTS"
-  | "CONTRACT_VIOLATION";
+  | "CONTRACT_VIOLATION"
+  | "INVALID_SERIES"
+  | "UNKNOWN_CHANNEL";
 
 export interface Issue {
   code: IssueCode;
@@ -106,6 +114,8 @@ export interface Issue {
   field: string;
   message: string;
   value?: unknown;
+  /** For providers that send several readings per delivery: which one this is about. */
+  reading_index?: number;
 }
 
 export interface ShipmentInfo {
