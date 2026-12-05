@@ -4,7 +4,7 @@ Receives tracker webhooks, validates them, converts them to PAXAFE sensor and lo
 
 The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so I built the Tive integration as the first adapter behind a shared pipeline, and added a second, deliberately different adapter (a passive data logger) to prove the split holds.
 
-- Stack: TypeScript, Next.js 16 route handlers on Vercel, Postgres on Supabase, postgres.js, Ajv, Vitest
+- Stack: Python 3.12, FastAPI on Vercel, Postgres on Supabase, psycopg 3 with plain SQL, fastjsonschema, pytest
 - Companion app: [`tive-mock-sender`](../tive-mock-sender)
 
 ## Live demo
@@ -17,15 +17,15 @@ The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so
 
 ## Quick start (local)
 
-Requires Node 20+ and Docker.
+Requires [uv](https://docs.astral.sh/uv/) and Docker.
 
 ```bash
-npm install
+uv sync
 cp .env.example .env
-npm run db:up                  # Postgres 17 on :54329, plus a paxafe_test database
-npm run db:migrate
-npm run apikey:create -- "Local dev" --providers Tive,Elpro --key pxf_local_dev_key
-npm run dev -- -p 3100
+docker compose up -d           # Postgres 17 on :54329, plus a paxafe_test database
+uv run paxafe migrate
+uv run paxafe apikey-create "Local dev" --providers Tive,Elpro --key pxf_local_dev_key
+uv run uvicorn app.main:app --port 3100 --env-file .env --reload
 
 export KEY=pxf_local_dev_key
 curl -X POST localhost:3100/api/webhook/tive \
@@ -34,29 +34,41 @@ curl -X POST localhost:3100/api/webhook/tive \
        "Temperature":{"Celsius":10.078125},"Location":{"Latitude":40.810562,"Longitude":-73.879285}}'
 ```
 
-`pxf_local_dev_key` matches the mock sender's `.env.example`, so the two apps work together locally without editing anything. Never use a fixed key in a deployed environment; omit `--key` to generate one.
+`pxf_local_dev_key` matches the mock sender's `.env.example`, so the two apps work together locally without editing anything. Never use a fixed key in a deployed environment; omit `--key` to generate one. Interactive API docs are at `/docs`.
+
+### Layout
+
+| Path | What |
+|---|---|
+| `app/main.py` | FastAPI routes, auth and body dependencies, the access-log middleware |
+| `app/ingest.py` | The shared pipeline: replay check, contract check, set-based upserts, the event row |
+| `app/providers/` | `tive.py`, `elpro.py` (pure transforms) and the registry in `__init__.py` |
+| `app/transform/` | Shared field helpers, rounding, address parsing, the PAXAFE contract check |
+| `app/reprocess.py`, `app/migrate.py` | Replaying stored payloads; the migration runner |
+| `app/cli.py` | `uv run paxafe migrate \| apikey-create \| apikey-revoke \| reprocess` |
+| `api/index.py` | Vercel entry point |
 
 ### Tests
 
 ```bash
-npm run test:unit   # 182 tests, no database needed
-npm test            # 232 tests: unit + integration against the paxafe_test database
-npm run typecheck && npm run lint
+uv run pytest tests/unit   # 184 tests, no database needed
+uv run pytest              # 240 tests: unit + integration against the paxafe_test database
+uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
 
 | Suite | Covers |
 |---|---|
-| `unit/samples.test.ts` | All 13 provided samples, each with a pinned status, issue codes and the reason. The reference sample produces exactly the two PAXAFE schema examples. |
-| `unit/transform-edge-cases.test.ts` | Timestamps (s/ms/µs, UTC fallback, missing offsets, impossible dates), sentinels, ranges, values the database could not store, coordinates, accuracy, IMEI, shipment |
-| `unit/elpro.test.ts` | Logger adapter: series expansion, offsets, units, per-row errors, row-accurate issue indexes, future upload times |
-| `unit/adapter-conformance.test.ts` | What every adapter must satisfy: contract-valid records, own provider and type, status consistent with output, never throws, deterministic |
-| `unit/numbers.test.ts`, `address.test.ts` | Rounding, numeric coercion, haversine, address parsing |
-| `integration/ingest.test.ts` | Real Postgres: samples replayed in order, exact replays, 5 concurrent identical deliveries, registry lookups, rename ordering, rollback, database-refused values recorded as 422 |
-| `integration/http.test.ts` | Route handlers: every status code, batches, body limits, provider scoping on writes and reads, cursor pagination |
-| `integration/migrate.test.ts` | The migration runner: racing runners, reruns, edited-migration detection, Supabase role grants revoked |
-| `integration/multi-provider.test.ts` | Logger re-uploads (duplicate vs conflict), per-row flags, provider-scoped identity and replay, every reprocessing path |
+| `unit/test_samples.py` | All 13 provided samples, each with a pinned status, issue codes and the reason. The reference sample produces exactly the two PAXAFE schema examples. |
+| `unit/test_tive_edge_cases.py` | Timestamps (s/ms/µs, UTC fallback, missing offsets, impossible dates), sentinels, ranges, values the database could not store, coordinates, accuracy, IMEI, shipment |
+| `unit/test_elpro.py` | Logger adapter: series expansion, offsets, units, per-row errors, row-accurate issue indexes, future upload times |
+| `unit/test_adapter_conformance.py` | What every adapter must satisfy: contract-valid records, own provider and type, status consistent with output, never throws, deterministic |
+| `unit/test_numbers_and_address.py` | Rounding, numeric coercion, haversine, address parsing |
+| `integration/test_ingest.py` | Real Postgres: samples replayed in order, exact replays, 5 concurrent identical deliveries, registry lookups, rename ordering, rollback, database-refused values recorded as 422 |
+| `integration/test_http.py` | The FastAPI app: every status code, batches, body limits, provider scoping on writes and reads, cursor pagination, one log line per request |
+| `integration/test_migrate.py` | The migration runner: racing runners, reruns, edited-migration detection, Supabase role grants revoked |
+| `integration/test_multi_provider.py` | Logger re-uploads (duplicate vs conflict), per-row flags, provider-scoped identity and replay, every reprocessing path |
 
-CI runs lint, typecheck, all tests against a Postgres service container, and a production build, then applies migrations to production on `main` (see Operations).
+CI runs ruff, mypy and all tests against a Postgres service container, checks `requirements.txt` matches `uv.lock`, then applies migrations to production on `main` (see Operations).
 
 ## API
 
@@ -150,7 +162,7 @@ Fields PAXAFE has no slot for are kept: the probe temperature in `sensor_reading
 
 ## How each provided sample is handled
 
-Replaying the 13 samples in file order, pinned by `tests/integration/ingest.test.ts`:
+Replaying the 13 samples in file order, pinned by `tests/integration/test_ingest.py`:
 
 | Sample | Result | Why |
 |---|---|---|
@@ -174,13 +186,13 @@ Sent alone to an empty database, "Device Name Only" is also `rejected`. Its resu
 
 ### Adapters behind one pipeline
 
-An adapter (`src/lib/providers/types.ts`) is a pure function: one vendor delivery in, PAXAFE records out. Everything else is shared:
+An adapter (`app/providers/base.py`) is a pure function: one vendor delivery in, PAXAFE records out. Everything else is shared:
 
 | Shared | Why it doesn't belong in an adapter |
 |---|---|
 | Provider-scoped keys | A leaked Tive key can't write or read another vendor's data |
 | Raw audit log, replay detection | Every vendor retries |
-| Contract check (Ajv, the provided `px-*.json` schemas unmodified) | An adapter bug can't store an off-contract record or claim another provider |
+| Contract check (fastjsonschema, the provided `px-*.json` schemas unmodified) | An adapter bug can't store an off-contract record or claim another provider |
 | Device registry keyed by `(provider, hardware id)` | IMEIs and logger serials are different id spaces |
 | First-write-wins storage, movement check, reprocessing | Same semantics for every vendor |
 
@@ -193,15 +205,15 @@ An adapter (`src/lib/providers/types.ts`) is a pure function: one vendor deliver
 | Location | Every reading | Only where the upload happened |
 | Redelivery | Exact retries | Re-uploads its whole memory each time |
 
-The logger format is my invention, not Elpro's API; `src/lib/providers/elpro.ts` says so. It was chosen to differ from Tive on every axis. Onboarding a real vendor means writing one adapter file, registering it in `providers/index.ts`, and adding fixtures to the conformance suite. No migrations or route changes.
+The logger format is my invention, not Elpro's API; `app/providers/elpro.py` says so. It was chosen to differ from Tive on every axis. Onboarding a real vendor means writing one adapter file, registering it in `providers/__init__.py`, and adding fixtures to the conformance suite. No migrations or route changes.
 
 ### Synchronous, one transaction per delivery
 
-The webhook transforms and commits before it responds, so the sender gets an exact result and a 503 is always safe to retry. Writes are set-based: each table gets one `INSERT … SELECT FROM jsonb_to_recordset … ON CONFLICT`, whatever the number of readings. A 2,000-row logger upload takes 10 statements and about 360 ms locally.
+The webhook transforms and commits before it responds, so the sender gets an exact result and a 503 is always safe to retry. Writes are set-based: each table gets one `INSERT … SELECT FROM jsonb_to_recordset … ON CONFLICT`, whatever the number of readings. A 2,000-row logger upload takes 10 statements and about 450 ms locally (250 ms for a full re-upload).
 
 Foreign keys on the reading tables are deferred. The event, device and shipment rows are therefore written last, so their row locks are held for milliseconds instead of the whole transaction.
 
-At higher volume, I'd have the webhook insert the raw event and enqueue it in the same transaction (Supabase Queues / pgmq), then return 202 with the event id. A worker would then run the same `ingestPayload`. That changes the response contract from a result to "accepted for processing", so I kept it synchronous here.
+At higher volume, I'd have the webhook insert the raw event and enqueue it in the same transaction (Supabase Queues / pgmq), then return 202 with the event id. A worker would then run the same `ingest_payload`. That changes the response contract from a result to "accepted for processing", so I kept it synchronous here.
 
 ### Accept what we can, report everything, never lose data
 
@@ -223,10 +235,10 @@ Every delivery is in `ingest_events`, including unparseable bodies. Issue codes 
 Every event and reading records the `transform_version` that produced it. After a mapping fix, stored raw payloads can be replayed:
 
 ```bash
-npm run reprocess -- --dry-run                    # per-event transactions, all rolled back
-npm run reprocess -- --provider Tive --stale      # only rows from an older version
-npm run reprocess -- --since 2026-12-01 --until 2026-12-05 --limit 1000
-npm run reprocess -- --event <uuid> --event <uuid>
+uv run paxafe reprocess --dry-run                 # per-event transactions, all rolled back
+uv run paxafe reprocess --provider Tive --stale      # only rows from an older version
+uv run paxafe reprocess --since 2026-12-01 --until 2026-12-05 --limit 1000
+uv run paxafe reprocess --event <uuid> --event <uuid>
 ```
 
 Reprocessing uses the same first-write-wins upsert. It updates a row only if this event owns it, never another event's row. A previously rejected event can become accepted. Readings a new mapping no longer produces are reported, not deleted. It pages through history in batches of 500, one transaction per event. This review bumped both adapters to `@2` (street null, new bounds), so `--stale` would regenerate every older row.
@@ -248,16 +260,16 @@ At scale, the reading and event tables would be range-partitioned by month with 
 ## Deployment (Vercel + Supabase)
 
 1. Create the Supabase project in the region closest to the Vercel functions (for example `us-east-1` with Vercel's `iad1`); every webhook makes several round trips to the database.
-2. Run migrations over the direct or session connection (DDL needs a session): `MIGRATION_DATABASE_URL=postgres://…:5432/postgres npm run db:migrate`
-3. Create keys: `npm run apikey:create -- "Tive webhook"` (Tive only by default) and `npm run apikey:create -- "Mock sender" --providers Tive,Elpro`.
-4. On Vercel, set `DATABASE_URL` to the transaction pooler (port 6543); the client uses `prepare: false` for it.
+2. Run migrations over the direct or session connection (DDL needs a session): `MIGRATION_DATABASE_URL=postgresql://…:5432/postgres uv run paxafe migrate`
+3. Create keys: `uv run paxafe apikey-create "Tive webhook"` (Tive only by default) and `uv run paxafe apikey-create "Mock sender" --providers Tive,Elpro`.
+4. On Vercel, set `DATABASE_URL` to the transaction pooler (port 6543); connections use `prepare_threshold=None` for it, and the pool size is `DB_POOL_MAX` (default 5).
 5. Check `curl https://<api>.vercel.app/api/health`: it reports the database and the latest applied migration.
 
 ## Operations
 
 ### Migrations
 
-- Forward-only SQL files in `supabase/migrations`, applied in name order by `npm run db:migrate` and recorded in `schema_migrations` with a SHA-256 checksum. Use this runner, not `supabase db push`: the two keep separate histories.
+- Forward-only SQL files in `supabase/migrations`, applied in name order by `uv run paxafe migrate` and recorded in `schema_migrations` with a SHA-256 checksum. Use this runner, not `supabase db push`: the two keep separate histories.
 - Safe to run concurrently: an advisory lock serializes runners, and each file is applied in its own transaction with its version row, so a failure leaves nothing half-applied.
 - Editing a migration that was already applied stops the runner with an error. Fix forward with a new file.
 - DDL runs with `lock_timeout = 5s`, so a migration waiting on a busy table fails instead of queueing every webhook behind it. Rerun it at a quieter moment, or split it.
@@ -286,7 +298,7 @@ Each ingest and reprocess transaction sets `statement_timeout = 10s` and `lock_t
 
 ### API keys
 
-Create with `npm run apikey:create`, which prints the key once and stores only its hash. Rotate by creating a new key, switching the sender to it, then `npm run apikey:revoke -- <prefix>` (the 8-character prefix printed at creation). Revocation applies on the next request.
+Create with `uv run paxafe apikey-create`, which prints the key once and stores only its hash. Rotate by creating a new key, switching the sender to it, then `uv run paxafe apikey-revoke <prefix>` (the 8-character prefix printed at creation). Revocation applies on the next request.
 
 ### Database access
 
@@ -295,7 +307,7 @@ RLS is on with no policies, and a second migration revokes every grant Supabase 
 ## Assumptions
 
 1. `device_id` is `DeviceName`, as the PAXAFE schema says. `EntityName` is stored but never used for identity.
-2. A missing `DeviceId` is resolved only if exactly one IMEI has used that `DeviceName` for this provider; otherwise the payload is rejected rather than guessed. A rejected payload can be recovered later with `npm run reprocess -- --event <id>`.
+2. A missing `DeviceId` is resolved only if exactly one IMEI has used that `DeviceName` for this provider; otherwise the payload is rejected rather than guessed. A rejected payload can be recovered later with `uv run paxafe reprocess --event <id>`.
 3. `EntryTimeEpoch` is authoritative; a disagreeing `EntryTimeUtc` is reported. A UTC string without an offset is ignored, not read in the server's timezone.
 4. Sentinels (−32768, −32767, 32767 and their ÷10 and ÷100 forms) mean "no reading" for temperature, probe, humidity, light and accelerometer values.
 5. Temperature plausibility is [−200, 100] °C, wide enough for LN2 dry shippers (about −190 °C).

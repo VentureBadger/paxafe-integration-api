@@ -1,0 +1,43 @@
+import os
+import re
+from functools import cache
+
+from psycopg import Connection
+from psycopg.rows import DictRow, dict_row
+from psycopg_pool import ConnectionPool
+
+Conn = Connection[DictRow]
+
+LOCAL_HOST = re.compile(r"@(localhost|127\.0\.0\.1|host\.docker\.internal|postgres)[:/]")
+
+
+def connect_kwargs(url: str) -> dict:
+    # Supabase's transaction pooler (port 6543) cannot hold prepared statements.
+    return {
+        "autocommit": True,
+        "prepare_threshold": None,
+        "row_factory": dict_row,
+        "sslmode": "disable" if LOCAL_HOST.search(url) else "require",
+        "connect_timeout": 10,
+    }
+
+
+def connect(url: str) -> Conn:
+    return Connection.connect(url, **connect_kwargs(url))
+
+
+@cache
+def get_pool() -> ConnectionPool[Conn]:
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        raise RuntimeError("DATABASE_URL is not set")
+    return ConnectionPool(
+        url,
+        min_size=0,
+        max_size=int(os.environ.get("DB_POOL_MAX", "5")),
+        max_idle=20,
+        timeout=10,
+        kwargs=connect_kwargs(url),
+        connection_class=Connection[DictRow],
+        open=True,
+    )

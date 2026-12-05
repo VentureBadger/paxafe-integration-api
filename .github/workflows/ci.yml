@@ -19,18 +19,17 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 3s --health-retries 20
     env:
-      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:54329/paxafe_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:54329/paxafe_test
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff format --check
+      - run: uv run ruff check
+      - run: uv run mypy app
+      - run: uv run pytest
+      - name: requirements.txt matches uv.lock
+        run: uv export --no-dev --no-hashes --no-emit-project -q -o /tmp/req.txt && diff /tmp/req.txt requirements.txt
 
   migrate-production:
     needs: test
@@ -42,10 +41,7 @@ jobs:
       MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --no-dev
       - if: env.MIGRATION_DATABASE_URL != ''
-        run: npm run db:migrate
+        run: uv run paxafe migrate

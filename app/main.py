@@ -1,0 +1,369 @@
+import json
+import re
+import time
+import uuid
+from collections import Counter
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+
+from fastapi import Depends, FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+
+from .auth import ApiClient, authenticate
+from .db import Conn, get_pool
+from .ingest import IngestContext, http_status_for, ingest_payload, record_unparseable_body
+from .log import Level, error_fields, log
+from .migrate import schema_version
+from .providers import ADAPTERS, ProviderAdapter, adapter_for_slug
+
+MAX_BODY_BYTES = 256 * 1024
+MAX_BATCH_SIZE = 100
+MAX_JSON_DEPTH = 32
+REQUEST_ID = re.compile(r"[\w.-]{1,100}", re.ASCII)
+JSON_CONTENT_TYPE = re.compile(r"application/(.+\+)?json\b", re.IGNORECASE)
+CURSOR = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?[+-]\d{2}(?::\d{2})?)\|([0-9a-f-]{36})")
+SECURITY_HEADERS = {
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "frame-ancestors 'none'",
+    "referrer-policy": "no-referrer",
+}
+
+app = FastAPI(
+    title="PAXAFE Device Integration API",
+    description="Receives tracker and logger data from device providers, validates it, and stores PAXAFE sensor and "
+    "location records. Every endpoint except /api/health needs an X-API-Key scoped to the provider.",
+    version="2.0.0",
+)
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, error: str, message: str, extra: dict | None = None, headers: dict | None = None):
+        self.status, self.error, self.message = status, error, message
+        self.extra, self.headers = extra or {}, headers or {}
+
+
+def problem(
+    request: Request, status: int, error: str, message: str, extra: dict | None = None, headers: dict | None = None
+):
+    body = {"request_id": request.state.request_id, "error": error, "message": message, **(extra or {})}
+    return JSONResponse(body, status, headers=headers)
+
+
+@app.exception_handler(ApiError)
+def api_error(request: Request, err: ApiError) -> JSONResponse:
+    return problem(request, err.status, err.error, err.message, err.extra, err.headers)
+
+
+@app.exception_handler(RequestValidationError)
+def invalid_parameter(request: Request, err: RequestValidationError) -> JSONResponse:
+    details = "; ".join(f"{'.'.join(str(p) for p in e['loc'][1:])}: {e['msg']}" for e in err.errors())
+    return problem(request, 400, "invalid_parameter", details)
+
+
+@app.middleware("http")
+async def request_scope(request: Request, call_next) -> Response:
+    started = time.monotonic()
+    incoming = request.headers.get("x-request-id") or ""
+    request.state.request_id = incoming if REQUEST_ID.fullmatch(incoming) else str(uuid.uuid4())
+    request.state.log_fields = {"client": None}
+    try:
+        response = await call_next(request)
+    except Exception as err:
+        log("error", "request failed", request_id=request.state.request_id, **error_fields(err))
+        response = problem(
+            request,
+            503,
+            "service_unavailable",
+            "Temporarily unable to process; retry later",
+            headers={"retry-after": "5"},
+        )
+    response.headers.update({"x-request-id": request.state.request_id, "cache-control": "no-store", **SECURITY_HEADERS})
+    path = request.url.path
+    if path.startswith("/api/") and path != "/api/health":
+        level: Level = "error" if response.status_code >= 500 else "warn" if response.status_code >= 400 else "info"
+        log(
+            level,
+            request.scope["route"].name if request.scope.get("route") else "request",
+            request_id=request.state.request_id,
+            method=request.method,
+            path=path,
+            status=response.status_code,
+            ms=round((time.monotonic() - started) * 1000),
+            **request.state.log_fields,
+        )
+    return response
+
+
+def get_conn() -> Iterator[Conn]:
+    with get_pool().connection() as conn:
+        yield conn
+
+
+DB = Annotated[Conn, Depends(get_conn)]
+
+
+def require_client(request: Request, conn: DB) -> ApiClient:
+    client = authenticate(conn, request.headers)
+    if not client:
+        raise ApiError(
+            401,
+            "unauthorized",
+            "Missing or invalid API key (send X-API-Key)",
+            headers={"www-authenticate": 'Bearer realm="paxafe"'},
+        )
+    request.state.log_fields["client"] = client.name
+    return client
+
+
+Client = Annotated[ApiClient, Depends(require_client)]
+
+
+def scoped_adapter(provider: str, request: Request, client: Client) -> ProviderAdapter:
+    adapter = adapter_for_slug(provider)
+    if not adapter:
+        raise ApiError(
+            404, "unknown_provider", f'No adapter for "{provider}"', {"providers": [a.slug for a in ADAPTERS]}
+        )
+    request.state.log_fields["provider"] = adapter.provider
+    if adapter.provider not in client.allowed_providers:
+        raise ApiError(403, "forbidden", f"This API key may not post {adapter.provider} data")
+    return adapter
+
+
+Adapter = Annotated[ProviderAdapter, Depends(scoped_adapter)]
+
+
+async def json_body(request: Request, _: Adapter) -> str:
+    content_type = request.headers.get("content-type", "")
+    if content_type and not JSON_CONTENT_TYPE.match(content_type):
+        raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
+    too_large = ApiError(413, "payload_too_large", f"Body exceeds {MAX_BODY_BYTES} bytes")
+    if int(request.headers.get("content-length") or 0) > MAX_BODY_BYTES:
+        raise too_large
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_BODY_BYTES:
+            raise too_large
+    return body.decode("utf-8", errors="replace")
+
+
+def structure_problem(value: Any, depth: int = 0) -> str | None:
+    if depth > MAX_JSON_DEPTH:
+        return f"JSON is nested deeper than {MAX_JSON_DEPTH} levels"
+    if isinstance(value, str):
+        return "Strings may not contain U+0000" if "\0" in value else None
+    children = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else []
+    for key, child in children:
+        found = (
+            "Keys may not contain U+0000"
+            if isinstance(key, str) and "\0" in key
+            else structure_problem(child, depth + 1)
+        )
+        if found:
+            return found
+    return None
+
+
+def reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def parse_body(body: str) -> tuple[Any, str | None]:
+    try:
+        value = json.loads(body, parse_constant=reject_constant)
+    except (ValueError, RecursionError) as err:
+        return None, f"Body is not valid JSON: {err}"
+    return value, structure_problem(value)
+
+
+@app.get("/", include_in_schema=False)
+def index() -> RedirectResponse:
+    return RedirectResponse("/docs")
+
+
+@app.post("/api/webhook/{provider}", name="webhook", summary="Ingest one delivery, or a batch of up to 100")
+def webhook(
+    request: Request, conn: DB, client: Client, adapter: Adapter, body: Annotated[str, Depends(json_body)]
+) -> JSONResponse:
+    ctx = IngestContext(request.state.request_id, client.id)
+    fields = request.state.log_fields
+    value, error = parse_body(body)
+    if error:
+        try:
+            fields["event_id"] = record_unparseable_body(conn, adapter.provider, body, ctx, error)
+        except Exception as err:
+            log("error", "failed to record unparseable body", request_id=ctx.request_id, **error_fields(err))
+        extra = {"event_id": fields["event_id"]} if fields.get("event_id") else {}
+        raise ApiError(400, "invalid_json", error, extra)
+
+    if not isinstance(value, list):
+        result = ingest_payload(conn, adapter, value, ctx)
+        fields |= {
+            "event_id": result.event_id,
+            "ingest_status": result.status,
+            "readings": len(result.readings),
+            "issue_codes": list(dict.fromkeys(i.code for i in result.issues)),
+        }
+        return JSONResponse(result.to_dict(), http_status_for(result.status))
+
+    if not 1 <= len(value) <= MAX_BATCH_SIZE:
+        raise ApiError(400, "invalid_batch", f"A batch must contain 1-{MAX_BATCH_SIZE} payloads")
+    results = []
+    for i, item in enumerate(value):
+        item_ctx = IngestContext(f"{ctx.request_id}:{i}", client.id)
+        try:
+            results.append(ingest_payload(conn, adapter, item, item_ctx).to_dict())
+        except Exception as err:
+            log("error", "batch item failed", request_id=item_ctx.request_id, **error_fields(err))
+            results.append(
+                {"request_id": item_ctx.request_id, "status": "error", "error": "service_unavailable", "retry": True}
+            )
+    summary = Counter(r["status"] for r in results)
+    fields |= {"batch": len(results), "summary": summary}
+    return JSONResponse(
+        {"request_id": ctx.request_id, "count": len(results), "summary": summary, "results": results}, 207
+    )
+
+
+EventStatus = Literal["accepted", "partial", "duplicate", "conflict", "rejected"]
+
+
+@app.get("/api/events", name="events query", summary="Ingestion log, newest first, with cursor paging")
+def list_events(
+    request: Request,
+    conn: DB,
+    client: Client,
+    status: EventStatus | None = None,
+    provider: str | None = None,
+    device_imei: str | None = None,
+    cursor: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> dict:
+    page = CURSOR.fullmatch(cursor) if cursor else None
+    if cursor and not page:
+        raise ApiError(400, "invalid_parameter", "cursor must be a next_cursor value from a previous page")
+    filters = ["provider = any(%s)"]
+    params: list[Any] = [client.allowed_providers]
+    for condition, value in (("status = %s", status), ("device_imei = %s", device_imei), ("provider = %s", provider)):
+        if value:
+            filters.append(condition)
+            params.append(value)
+    if page:
+        filters.append("(received_at, id) < (%s::timestamptz, %s::uuid)")
+        params += [page[1], page[2]]
+    rows = conn.execute(
+        "select id::text, received_at, received_at::text || '|' || id as cursor, request_id, provider, status, device_imei,"
+        " device_name, shipment_id, reading_at, issues, duplicate_of::text, processing_ms from ingest_events"
+        f" where {' and '.join(filters)} order by received_at desc, id desc limit %s",
+        [*params, limit],
+    ).fetchall()
+    next_cursor = rows[-1]["cursor"] if len(rows) == limit else None
+    return {"request_id": request.state.request_id, "events": rows, "next_cursor": next_cursor}
+
+
+@app.get("/api/events/{event_id}", name="event query", summary="One delivery with its raw payload and records")
+def get_event(request: Request, conn: DB, client: Client, event_id: uuid.UUID) -> dict:
+    event = conn.execute(
+        "select id::text, received_at, request_id, provider, status, device_imei, device_name, account_id, shipment_id,"
+        " reading_at, issues, duplicate_of::text, processing_ms, transform_version, reprocessed_at, raw_payload, raw_body"
+        " from ingest_events where id = %s and provider = any(%s)",
+        [event_id, client.allowed_providers],
+    ).fetchone()
+    if not event:
+        raise ApiError(404, "not_found", "No such event")
+    sensor = conn.execute(
+        "select px_payload, quality_flags, probe_temperature_c, extras, transform_version from sensor_readings"
+        " where event_id = %s order by recorded_at",
+        [event_id],
+    ).fetchall()
+    location = conn.execute(
+        "select px_payload, quality_flags, transform_version from location_readings where event_id = %s order by recorded_at",
+        [event_id],
+    ).fetchall()
+    return {
+        "request_id": request.state.request_id,
+        "event": event,
+        "sensor": [
+            r["px_payload"]
+            | {
+                "_quality_flags": r["quality_flags"],
+                "_probe_temperature": None if r["probe_temperature_c"] is None else float(r["probe_temperature_c"]),
+                "_extras": r["extras"],
+                "_transform_version": r["transform_version"],
+            }
+            for r in sensor
+        ],
+        "location": [
+            r["px_payload"] | {"_quality_flags": r["quality_flags"], "_transform_version": r["transform_version"]}
+            for r in location
+        ],
+    }
+
+
+def parse_time(value: str | None, name: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        if value.isdigit():
+            return datetime.fromtimestamp(int(value) / 1000, UTC)
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError):
+        raise ApiError(400, "invalid_parameter", f"{name} must be epoch ms or an ISO timestamp") from None
+
+
+@app.get("/api/readings", name="readings query", summary="Stored PAXAFE records for a device or shipment")
+def list_readings(
+    request: Request,
+    conn: DB,
+    client: Client,
+    device_imei: str | None = None,
+    device_id: str | None = None,
+    shipment_id: str | None = None,
+    provider: str | None = None,
+    start: Annotated[str | None, Query(alias="from")] = None,
+    to: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict:
+    if not (device_imei or device_id or shipment_id):
+        raise ApiError(400, "invalid_parameter", "Filter by device_imei, device_id or shipment_id")
+    filters = ["provider = any(%s)"]
+    params: list[Any] = [client.allowed_providers]
+    for condition, value in (
+        ("device_imei = %s", device_imei),
+        ("device_id = %s", device_id),
+        ("shipment_id = %s", shipment_id),
+        ("provider = %s", provider),
+        ("recorded_at >= %s", parse_time(start, "from")),
+        ("recorded_at <= %s", parse_time(to, "to")),
+    ):
+        if value:
+            filters.append(condition)
+            params.append(value)
+    where = " and ".join(filters)
+
+    def query(table: str) -> list[dict]:
+        rows = conn.execute(
+            f"select px_payload, quality_flags from {table} where {where} order by recorded_at desc limit %s",
+            [*params, limit],
+        ).fetchall()
+        return [r["px_payload"] | {"_quality_flags": r["quality_flags"]} for r in rows]
+
+    return {
+        "request_id": request.state.request_id,
+        "sensor": query("sensor_readings"),
+        "location": query("location_readings"),
+    }
+
+
+@app.get("/api/health", summary="Liveness and database readiness; no API key needed")
+def health() -> JSONResponse:
+    try:
+        with get_pool().connection() as conn:
+            schema = schema_version(conn)
+        return JSONResponse({"status": "ok", "database": "ok", "schema": schema})
+    except Exception as err:
+        log("error", "health check failed", **error_fields(err))
+        return JSONResponse({"status": "degraded", "database": "unreachable"}, 503)
