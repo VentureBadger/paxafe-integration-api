@@ -5,7 +5,7 @@ Receives tracker webhooks, validates them, converts them to PAXAFE sensor and lo
 The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so I built the Tive integration as the first adapter behind a shared pipeline, and added a second, deliberately different adapter (a passive data logger) to prove the split holds.
 
 - Stack: Python 3.12, FastAPI on Vercel, Postgres on Supabase, psycopg 3 with plain SQL, fastjsonschema, pytest
-- Companion app: [`tive-mock-sender`](../tive-mock-sender)
+- Companion app: [`tive-mock-sender`](../tive-mock-sender), in TypeScript and Next.js
 
 ## Live demo
 
