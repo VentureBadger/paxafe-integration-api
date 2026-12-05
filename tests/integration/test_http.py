@@ -1,4 +1,5 @@
 import json
+import uuid
 from urllib.parse import quote
 
 import pytest
@@ -267,3 +268,10 @@ class TestLogging:
         [line] = self.lines(capsys)
         assert (line["level"], line["status"], line["client"]) == ("warn", 401, None)
         assert "pxf_wrong_key" not in json.dumps(line)
+
+
+def test_a_read_needs_only_one_pooled_connection_at_a_time(api, monkeypatch):
+    monkeypatch.setenv("DB_POOL_MAX", "1")
+    get_pool.cache_clear()
+    for path in ("/api/events", "/api/readings?device_imei=1", f"/api/events/{uuid.uuid4()}"):
+        assert api.get(path, headers={"x-api-key": KEY}).status_code in (200, 404)

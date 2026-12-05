@@ -53,7 +53,7 @@ curl -X POST localhost:3100/api/webhook/tive \
 
 ```bash
 uv run pytest tests/unit   # 193 tests, no database needed
-uv run pytest              # 257 tests: unit + integration against the paxafe_test database
+uv run pytest              # 259 tests: unit + integration against the paxafe_test database
 uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
 
@@ -69,11 +69,11 @@ uv run ruff check && uv run ruff format --check && uv run mypy app
 | `integration/test_migrate.py` | The migration runner: racing runners, reruns, edited-migration detection, Supabase role grants revoked |
 | `integration/test_multi_provider.py` | Logger re-uploads (duplicate vs conflict), per-row flags, provider-scoped identity and replay, every reprocessing path |
 
-CI runs ruff, mypy and all tests against a Postgres service container, checks `requirements.txt` matches `uv.lock`, then applies migrations to production on `main` (see Operations).
+CI runs ruff, mypy and all tests against a Postgres service container, checks `requirements.txt` matches `uv.lock`, typechecks and tests the edge Worker, then applies migrations to production on `main` (see Operations).
 
 ## API
 
-Every endpoint except `/api/health` requires `X-API-Key` (or `Authorization: Bearer`).
+Every endpoint except `/api/health` requires `X-API-Key` (or `Authorization: Bearer`; the edge Worker accepts `X-API-Key` only).
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -222,17 +222,20 @@ The weakness is that capture depends on Postgres: if the transaction fails or th
 
 ```
 Tive ──► Worker /api/webhook/{provider} ──► Cloudflare Queue ──► consumer ──► POST /api/webhook/{provider} (this API)
-          key, size and type checks,           retries, then a        2xx and 4xx: ack (final answer)
-          202 + request id                     dead-letter queue      5xx, 408, 429, network: retry with backoff
+          key, scope, size and type checks,    retries, then a        2xx and 4xx: ack (final answer)
+          202 + request id                     dead-letter queue      5xx, 401, 403, 408, 429, network, or a
+                                                                      batch item marked retry: retry with backoff
 ```
 
 - Capture no longer depends on the database. The Worker accepts the delivery once the queue has it, so a database outage or a slow transaction delays processing instead of losing data. Locally: with the API stopped, deliveries still get 202, and they are stored as soon as it is back.
 - The ingest code is unchanged. The consumer calls the same synchronous endpoint, which is already idempotent (payload hash, first write wins), so the queue's at-least-once redelivery is harmless.
-- The Worker only lets known keys through: `EDGE_KEY_HASHES` holds their SHA-256 hashes. It forwards the key inside the queue message (which stays in our Cloudflare account), so the API still applies each client's provider scope.
+- The Worker only lets known keys through: `EDGE_KEY_HASHES` is a comma-separated list of SHA-256 key hashes, each optionally followed by its providers (`<hash>:tive|elpro`), so an out-of-scope post gets 403 at the edge instead of a 202. Revoking a key means removing its hash here as well as `apikey-revoke`. If the API still refuses a key (401/403), the message is retried and ends in the dead-letter queue rather than being dropped.
+- The key travels inside the queue message, so the API applies the client's full scope. The cost: keys sit in queue and dead-letter messages, readable by anyone with access to the Cloudflare account. Production would enqueue a key hash and have the consumer authenticate with one service key.
 - The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender's "Through the edge queue" scenario does exactly that.
 - The queue is never a single point of failure. If the Worker cannot put a delivery on the queue, it posts it straight to this API and returns the API's own answer, marked `x-ingest-path: direct` (queued deliveries are marked `queued`). Only when the queue and the API are both down does the sender get 503 + `Retry-After`. If the Worker itself is down, the runbook step is pointing the Tive webhook back at this API's URL.
-- Retries back off from 2 s to 5 min, honouring `Retry-After`. After 10 attempts (about 15 minutes) a message moves to `paxafe-ingest-dlq`, where it stays until replayed.
-- Limits: bodies up to 120 KB (a queue message holds 128 KB); `received_at` is when the API processed the delivery, the edge time is in the Worker's logs; the queue does not preserve order, so the movement check has the same out-of-order caveat as reprocessing.
+- Retries back off from 2 s doubling to 5 min, plus up to 25% random spread so a backlog does not retry in lockstep. A `Retry-After` can lengthen a wait but never shorten it below the backoff. After 30 retries (about 2 hours) a message moves to `paxafe-ingest-dlq`, which keeps it for the queue's retention period (4 days by default) until replayed.
+- At most 5 consumer invocations run at once (`max_concurrency`), each posting up to 25 messages, so draining a backlog after an outage cannot open more connections than the database can take.
+- Limits: bodies up to 120,000 bytes, counted as they stream in (a queue message holds 128 KB); `received_at` is when the API processed the delivery, the edge time is in the Worker's logs; the queue does not preserve order, so the movement check has the same out-of-order caveat as reprocessing.
 
 Run it locally (it simulates the queue):
 
@@ -240,7 +243,7 @@ Run it locally (it simulates the queue):
 cd edge && npm install
 cp .dev.vars.example .dev.vars   # allows pxf_local_dev_key
 npm run dev                      # http://localhost:8787, forwards to API_URL in wrangler.jsonc
-npm test                         # 18 tests: capture checks, direct fallback, ack/retry decisions, backoff
+npm test                         # 25 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
 ```
 
 Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, set `API_URL` to the deployed API in `wrangler.jsonc`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
@@ -285,11 +288,11 @@ One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is com
 | `shipments` | Merged with `COALESCE`, so a sparse payload can't erase known fields |
 | `api_clients` | SHA-256 hash of each key, `allowed_providers`, revocation, `last_used_at` (written at most once a minute) |
 
-At scale, the reading and event tables would be range-partitioned by month with a retention policy. At 5,000 devices reporting every 10 minutes, measured row sizes give roughly 2 GB a day across the event and reading tables.
+At scale, the reading and event tables would be range-partitioned by month with a retention policy. At 5,000 devices reporting every 10 minutes, measured row sizes (about 4.5 KB per delivery with indexes) give roughly 3 GB a day across the event and reading tables.
 
 ## Deployment (Vercel + Supabase)
 
-1. Create the Supabase project in the region `vercel.json` pins the functions to (`iad1`, which is `us-east-1`), or change `regions` to match. Every webhook makes about 15 round trips to the database.
+1. Create the Supabase project in the region `vercel.json` pins the functions to (`iad1`, which is `us-east-1`), or change `regions` to match. Every webhook makes about 16 round trips to the database.
 2. Run migrations over the direct or session connection (DDL needs a session): `MIGRATION_DATABASE_URL=postgresql://…:5432/postgres uv run paxafe migrate`
 3. Create keys: `uv run paxafe apikey-create "Tive webhook"` (Tive only by default) and `uv run paxafe apikey-create "Mock sender" --providers Tive,Elpro`.
 4. On Vercel, set `DATABASE_URL` to the transaction pooler (port 6543); connections use `prepare_threshold=None` for it, and the pool size is `DB_POOL_MAX` (default 5).

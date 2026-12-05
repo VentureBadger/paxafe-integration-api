@@ -11,7 +11,10 @@ function env(send = vi.fn(async () => {})) {
 const post = (headers: Record<string, string>, body = "{}", path = "/api/webhook/tive") =>
   new Request(`http://edge${path}`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": KEY, ...headers }, body });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("capture", () => {
   it("queues the raw body and answers 202 with a request id", async () => {
@@ -36,6 +39,31 @@ describe("capture", () => {
   it("checks the actual size, not only the header", async () => {
     const { send, env: e } = env();
     expect((await capture(post({}, "x".repeat(120_001)), e)).status).toBe(413);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refuses a provider outside the key's scope", async () => {
+    const send = vi.fn(async () => {});
+    const e = { INGEST: { send }, API_URL: "http://api", EDGE_KEY_HASHES: `${KEY_HASH}:elpro` } as unknown as Env;
+    expect((await capture(post({}), e)).status).toBe(403);
+    expect((await capture(post({}, "{}", "/api/webhook/elpro"), e)).status).toBe(202);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops reading a streamed body once it passes the limit", async () => {
+    const { send, env: e } = env();
+    const stream = new ReadableStream({
+      pull(c) {
+        c.enqueue(new Uint8Array(50_000));
+      },
+    });
+    const req = new Request("http://edge/api/webhook/tive", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": KEY },
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+    expect((await capture(req, e)).status).toBe(413);
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -81,8 +109,9 @@ describe("deliver", () => {
     ack: ReturnType<typeof vi.fn>;
     retry: ReturnType<typeof vi.fn>;
   };
-  const api = (status: number, headers: Record<string, string> = {}) =>
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "accepted" }, { status, headers })));
+  const api = (status: number, headers: Record<string, string> = {}, body: object = { status: "accepted" }) =>
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(body, { status, headers })));
+  const noJitter = () => vi.spyOn(Math, "random").mockReturnValue(0);
 
   it("forwards the body, key and request id to the API, then acks", async () => {
     api(200);
@@ -94,28 +123,59 @@ describe("deliver", () => {
     expect([m.ack.mock.calls.length, m.retry.mock.calls.length]).toEqual([1, 0]);
   });
 
-  it.each([400, 401, 422])("acks a final %i: retrying cannot change the answer", async (status) => {
+  it.each([400, 413, 422])("acks a final %i: retrying cannot change the answer", async (status) => {
     api(status);
     const m = message();
     await deliver(m, env().env);
     expect(m.ack).toHaveBeenCalled();
   });
 
-  it("retries a 503 after the API's Retry-After", async () => {
-    api(503, { "retry-after": "5" });
+  it("retries a 503 no sooner than the API's Retry-After", async () => {
+    noJitter();
+    api(503, { "retry-after": "60" });
     const m = message(3);
     await deliver(m, env().env);
-    expect(m.retry).toHaveBeenCalledWith({ delaySeconds: 5 });
+    expect(m.retry).toHaveBeenCalledWith({ delaySeconds: 60 });
+  });
+
+  it("keeps a short Retry-After from collapsing the backoff", () => {
+    noJitter();
+    expect(retryDelay(6, "5")).toBe(64);
+  });
+
+  it.each([401, 403])("keeps a %i for retry, then the DLQ: the edge and the API disagree about the key", async (status) => {
+    api(status);
+    const m = message();
+    await deliver(m, env().env);
+    expect([m.ack.mock.calls.length, m.retry.mock.calls.length]).toEqual([0, 1]);
+  });
+
+  it("retries a batch when any item asked to be retried", async () => {
+    api(207, {}, { summary: { accepted: 1, error: 1 }, results: [{ status: "accepted" }, { status: "error", retry: true }] });
+    const m = message();
+    await deliver(m, env().env);
+    expect(m.retry).toHaveBeenCalled();
+  });
+
+  it("acks a batch where every item is final", async () => {
+    api(207, {}, { results: [{ status: "accepted" }, { status: "rejected" }] });
+    const m = message();
+    await deliver(m, env().env);
+    expect(m.ack).toHaveBeenCalled();
   });
 
   it("retries with backoff when the API is unreachable", async () => {
+    noJitter();
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));
     const m = message(4);
     await deliver(m, env().env);
     expect(m.retry).toHaveBeenCalledWith({ delaySeconds: 16 });
   });
 
-  it("caps the backoff at five minutes", () => {
+  it("caps the backoff at five minutes and spreads retries by up to a quarter", () => {
+    noJitter();
     expect([retryDelay(1, null), retryDelay(12, null), retryDelay(1, "999")]).toEqual([2, 300, 300]);
+    vi.spyOn(Math, "random").mockReturnValue(0.99);
+    expect(retryDelay(12, null)).toBe(374);
   });
 });

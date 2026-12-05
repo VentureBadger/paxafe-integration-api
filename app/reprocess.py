@@ -6,7 +6,7 @@ import psycopg
 
 from .db import Conn
 from .ingest import event_columns, persist_result, run_adapter, set_timeouts
-from .providers import adapter_for_provider
+from .providers import ADAPTERS, adapter_for_provider
 from .transform.common import iso, to_ms
 
 PAGE_SIZE = 100
@@ -44,6 +44,10 @@ def fetch_page(conn: Conn, opts: ReprocessOptions, after: dict | None, size: int
     if opts.stale_only and adapter:
         filters.append("transform_version is distinct from %s")
         params.append(adapter.transform_version)
+    elif opts.stale_only:
+        cases = " ".join("when %s then %s" for _ in ADAPTERS)
+        filters.append(f"transform_version is distinct from (case provider {cases} end)")
+        params += [v for a in ADAPTERS for v in (a.provider, a.transform_version)]
     if opts.since:
         filters.append("received_at >= %s")
         params.append(opts.since)

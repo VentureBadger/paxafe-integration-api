@@ -104,6 +104,11 @@ class TestReprocessing:
         )
         assert reprocess_events(conn, ReprocessOptions(stale_only=True)).events == 0
 
+    def test_stale_events_are_found_across_providers_whatever_the_limit(self, conn):
+        ingest_all_samples(conn)
+        conn.execute("update ingest_events set transform_version = 'tive@0' where device_imei = '866088073468440'")
+        assert reprocess_events(conn, ReprocessOptions(stale_only=True, limit=3)).events == 3
+
     def test_recovers_a_payload_rejected_before_its_device_was_known(self, conn):
         first = tive(conn, sample("Device Name Only") | {"EntryTimeEpoch": 1739300000000})
         assert first.status == "rejected"

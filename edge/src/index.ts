@@ -12,6 +12,13 @@ export interface Delivery {
   receivedAt: string;
 }
 
+interface Outcome {
+  status?: string;
+  error?: string;
+  summary?: Record<string, number>;
+  results?: { retry?: boolean }[];
+}
+
 const PROVIDERS = new Set(["tive", "elpro"]);
 const MAX_BODY_BYTES = 120_000;
 const MAX_RETRY_DELAY_S = 300;
@@ -34,6 +41,26 @@ function postToApi(env: Env, d: Pick<Delivery, "provider" | "body" | "apiKey" | 
   });
 }
 
+function scopeFor(env: Env, hash: string): string[] | undefined {
+  for (const entry of env.EDGE_KEY_HASHES.split(",")) {
+    const [h, providers = ""] = entry.trim().toLowerCase().split(":");
+    if (h === hash) return providers.split("|").filter(Boolean);
+  }
+}
+
+async function readCapped(req: Request): Promise<string | null> {
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) return null;
+  const decoder = new TextDecoder();
+  let text = "";
+  let size = 0;
+  for await (const chunk of (req.body ?? []) as AsyncIterable<Uint8Array>) {
+    size += chunk.byteLength;
+    if (size > MAX_BODY_BYTES) return null;
+    text += decoder.decode(chunk, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 function reply(status: number, body: Record<string, unknown>, headers: Record<string, string> = {}) {
   return Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 }
@@ -51,19 +78,15 @@ export async function capture(req: Request, env: Env): Promise<Response> {
   if (req.method !== "POST" || !provider) return fail(404, "not_found", "POST /api/webhook/{provider}");
 
   const key = req.headers.get("x-api-key") ?? "";
-  const allowed = env.EDGE_KEY_HASHES.split(",").map((h) => h.trim().toLowerCase());
-  if (!key || !allowed.includes(await sha256Hex(key))) return fail(401, "unauthorized", "Missing or invalid X-API-Key");
+  const scope = key ? scopeFor(env, await sha256Hex(key)) : undefined;
+  if (!scope) return fail(401, "unauthorized", "Missing or invalid X-API-Key");
   if (!PROVIDERS.has(provider)) return fail(404, "unknown_provider", `Known providers: ${[...PROVIDERS].join(", ")}`);
+  if (scope.length && !scope.includes(provider)) return fail(403, "forbidden", `This key may not post to ${provider}`);
   if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) {
     return fail(415, "unsupported_media_type", "Content-Type must be application/json");
   }
-  if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) {
-    return fail(413, "payload_too_large", `Body must be at most ${MAX_BODY_BYTES} bytes`);
-  }
-  const body = await req.text();
-  if (new TextEncoder().encode(body).length > MAX_BODY_BYTES) {
-    return fail(413, "payload_too_large", `Body must be at most ${MAX_BODY_BYTES} bytes`);
-  }
+  const body = await readCapped(req);
+  if (body === null) return fail(413, "payload_too_large", `Body must be at most ${MAX_BODY_BYTES} bytes`);
 
   try {
     await env.INGEST.send({ provider, body, apiKey: key, requestId, receivedAt: new Date().toISOString() });
@@ -97,13 +120,15 @@ async function deliverDirectly(env: Env, d: Pick<Delivery, "provider" | "body" |
   }
 }
 
-export function isRetryable(status: number) {
-  return status >= 500 || status === 408 || status === 429;
+export function isRetryable(status: number, outcome: Outcome | null) {
+  if (status === 207) return outcome?.results?.some((r) => r.retry) ?? false;
+  return status >= 500 || [401, 403, 408, 429].includes(status);
 }
 
 export function retryDelay(attempts: number, retryAfter: string | null) {
-  const hinted = Number(retryAfter);
-  return Math.min(Number.isFinite(hinted) && hinted > 0 ? hinted : 2 ** attempts, MAX_RETRY_DELAY_S);
+  const hinted = Number(retryAfter) || 0;
+  const base = Math.min(Math.max(hinted, 2 ** attempts), MAX_RETRY_DELAY_S);
+  return Math.round(base * (1 + Math.random() / 4));
 }
 
 export async function deliver(message: Message<Delivery>, env: Env): Promise<void> {
@@ -117,10 +142,10 @@ export async function deliver(message: Message<Delivery>, env: Env): Promise<voi
     message.retry({ delaySeconds: retryDelay(message.attempts, null) });
     return;
   }
-  const outcome = (await res.json().catch(() => null)) as { status?: string; error?: string } | null;
-  const result = { ...fields, http_status: res.status, status: outcome?.status ?? outcome?.error };
-  if (isRetryable(res.status)) {
-    log("warn", "api failed, will retry", result);
+  const outcome = (await res.json().catch(() => null)) as Outcome | null;
+  const result = { ...fields, http_status: res.status, status: outcome?.status ?? outcome?.error ?? outcome?.summary };
+  if (isRetryable(res.status, outcome)) {
+    log(res.status === 401 || res.status === 403 ? "error" : "warn", "api failed, will retry", result);
     message.retry({ delaySeconds: retryDelay(message.attempts, res.headers.get("retry-after")) });
   } else {
     log(res.status >= 400 ? "warn" : "info", "delivered", result);

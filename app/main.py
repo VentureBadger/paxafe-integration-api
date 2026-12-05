@@ -261,8 +261,8 @@ def parse_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
 @app.get("/api/events", name="events query", summary="Ingestion log, newest first, with cursor paging")
 def list_events(
     request: Request,
-    conn: DB,
     client: Client,
+    conn: DB,
     status: IngestStatus | None = None,
     provider: str | None = None,
     device_imei: str | None = None,
@@ -295,7 +295,7 @@ def list_events(
 
 
 @app.get("/api/events/{event_id}", name="event query", summary="One delivery with its raw payload and records")
-def get_event(request: Request, conn: DB, client: Client, event_id: uuid.UUID) -> dict:
+def get_event(request: Request, client: Client, conn: DB, event_id: uuid.UUID) -> dict:
     event = conn.execute(
         "select id::text, received_at, request_id, provider, status, device_imei, device_name, account_id, shipment_id,"
         " reading_at, issues, duplicate_of::text, processing_ms, transform_version, reprocessed_at, raw_payload, raw_body"
@@ -347,8 +347,8 @@ def parse_time(value: str | None, name: str) -> datetime | None:
 @app.get("/api/readings", name="readings query", summary="Stored PAXAFE records for a device or shipment")
 def list_readings(
     request: Request,
-    conn: DB,
     client: Client,
+    conn: DB,
     device_imei: str | None = None,
     device_id: str | None = None,
     shipment_id: str | None = None,
