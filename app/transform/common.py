@@ -7,8 +7,8 @@ from .numbers import Number, coerce_number, fmt
 from .types import Issue, IssueCode, Json, Scope
 
 # Firmware reports a missing or faulty probe as int16 min/max, sometimes scaled by 1/10 or 1/100.
-# They are numerically valid, so a range check alone would let 327.67 °C through.
-SENSOR_SENTINELS = {-32768, -32767, 32767, -3276.8, 3276.7, -327.68, 327.67}
+# They get their own issue code: "no reading" is a different fact from "implausible reading".
+SENSOR_SENTINELS = {-32768, -32767, 32767, -3276.8, -3276.7, 3276.7, -327.68, -327.67, 327.67}
 
 
 @dataclass(frozen=True)
@@ -42,11 +42,10 @@ def to_ms(dt: datetime) -> int:
 
 
 def iso(ms: int) -> str:
-    return to_datetime(ms).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def is_object(v: Any) -> bool:
-    return isinstance(v, dict)
+    try:
+        return to_datetime(ms).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    except OverflowError:
+        return f"{ms} ms since 1970"
 
 
 class IssueCollector:
@@ -200,9 +199,10 @@ def parse_iso_with_offset(value: Any) -> int | None:
     try:
         offset = timedelta(0) if zulu else (1 if sign == "+" else -1) * timedelta(hours=int(off_h), minutes=int(off_m))
         dt = datetime(int(y), int(mo), int(d), int(h), int(mi), int(s or 0), tzinfo=timezone(offset))
-    except ValueError:
+        ms = to_ms(dt)
+    except (ValueError, OverflowError):
         return None
-    return to_ms(dt) + int((frac or "0")[:3].ljust(3, "0"))
+    return ms + int((frac or "0")[:3].ljust(3, "0"))
 
 
 def accuracy_category(meters: Number | None) -> str | None:

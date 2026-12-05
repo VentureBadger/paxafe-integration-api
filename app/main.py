@@ -1,11 +1,12 @@
 import json
+import math
 import re
 import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from .auth import ApiClient, authenticate
 from .db import Conn, get_pool
-from .ingest import IngestContext, http_status_for, ingest_payload, record_unparseable_body
+from .ingest import IngestContext, IngestStatus, http_status_for, ingest_payload, record_unparseable_body
 from .log import Level, error_fields, log
 from .migrate import schema_version
 from .providers import ADAPTERS, ProviderAdapter, adapter_for_slug
@@ -23,7 +24,6 @@ MAX_BATCH_SIZE = 100
 MAX_JSON_DEPTH = 32
 REQUEST_ID = re.compile(r"[\w.-]{1,100}", re.ASCII)
 JSON_CONTENT_TYPE = re.compile(r"application/(.+\+)?json\b", re.IGNORECASE)
-CURSOR = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?[+-]\d{2}(?::\d{2})?)\|([0-9a-f-]{36})")
 SECURITY_HEADERS = {
     "x-content-type-options": "nosniff",
     "content-security-policy": "frame-ancestors 'none'",
@@ -104,8 +104,9 @@ def get_conn() -> Iterator[Conn]:
 DB = Annotated[Conn, Depends(get_conn)]
 
 
-def require_client(request: Request, conn: DB) -> ApiClient:
-    client = authenticate(conn, request.headers)
+def require_client(request: Request) -> ApiClient:
+    with get_pool().connection() as conn:
+        client = authenticate(conn, request.headers)
     if not client:
         raise ApiError(
             401,
@@ -135,12 +136,16 @@ def scoped_adapter(provider: str, request: Request, client: Client) -> ProviderA
 Adapter = Annotated[ProviderAdapter, Depends(scoped_adapter)]
 
 
+# Depends on Adapter so that 401, 404 and 403 are decided before 415 and 413.
 async def json_body(request: Request, _: Adapter) -> str:
     content_type = request.headers.get("content-type", "")
     if content_type and not JSON_CONTENT_TYPE.match(content_type):
         raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
     too_large = ApiError(413, "payload_too_large", f"Body exceeds {MAX_BODY_BYTES} bytes")
-    if int(request.headers.get("content-length") or 0) > MAX_BODY_BYTES:
+    declared = request.headers.get("content-length") or "0"
+    if not declared.isdigit():
+        raise ApiError(400, "invalid_content_length", "Content-Length must be a number")
+    if int(declared) > MAX_BODY_BYTES:
         raise too_large
     body = bytearray()
     async for chunk in request.stream():
@@ -150,20 +155,30 @@ async def json_body(request: Request, _: Adapter) -> str:
     return body.decode("utf-8", errors="replace")
 
 
+def storable_text(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return "\0" not in text
+
+
+# Postgres jsonb cannot hold U+0000 or lone surrogates; deep nesting is refused to keep parsing cheap.
 def structure_problem(value: Any, depth: int = 0) -> str | None:
     if depth > MAX_JSON_DEPTH:
         return f"JSON is nested deeper than {MAX_JSON_DEPTH} levels"
     if isinstance(value, str):
-        return "Strings may not contain U+0000" if "\0" in value else None
-    children = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else []
-    for key, child in children:
-        found = (
-            "Keys may not contain U+0000"
-            if isinstance(key, str) and "\0" in key
-            else structure_problem(child, depth + 1)
-        )
-        if found:
-            return found
+        return None if storable_text(value) else "Strings may not contain U+0000 or unpaired surrogates"
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not storable_text(key):
+                return "Keys may not contain U+0000 or unpaired surrogates"
+            if found := structure_problem(child, depth + 1):
+                return found
+    if isinstance(value, list):
+        for child in value:
+            if found := structure_problem(child, depth + 1):
+                return found
     return None
 
 
@@ -171,9 +186,16 @@ def reject_constant(name: str) -> None:
     raise ValueError(f"{name} is not valid JSON")
 
 
+def finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is too large for a JSON number")
+    return value
+
+
 def parse_body(body: str) -> tuple[Any, str | None]:
     try:
-        value = json.loads(body, parse_constant=reject_constant)
+        value = json.loads(body, parse_constant=reject_constant, parse_float=finite_float)
     except (ValueError, RecursionError) as err:
         return None, f"Body is not valid JSON: {err}"
     return value, structure_problem(value)
@@ -186,7 +208,7 @@ def index() -> RedirectResponse:
 
 @app.post("/api/webhook/{provider}", name="webhook", summary="Ingest one delivery, or a batch of up to 100")
 def webhook(
-    request: Request, conn: DB, client: Client, adapter: Adapter, body: Annotated[str, Depends(json_body)]
+    request: Request, client: Client, adapter: Adapter, body: Annotated[str, Depends(json_body)], conn: DB
 ) -> JSONResponse:
     ctx = IngestContext(request.state.request_id, client.id)
     fields = request.state.log_fields
@@ -228,7 +250,12 @@ def webhook(
     )
 
 
-EventStatus = Literal["accepted", "partial", "duplicate", "conflict", "rejected"]
+def parse_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+    received_at, _, event_id = cursor.partition("|")
+    try:
+        return datetime.fromisoformat(received_at), uuid.UUID(event_id)
+    except ValueError:
+        raise ApiError(400, "invalid_parameter", "cursor must be a next_cursor value from a previous page") from None
 
 
 @app.get("/api/events", name="events query", summary="Ingestion log, newest first, with cursor paging")
@@ -236,24 +263,21 @@ def list_events(
     request: Request,
     conn: DB,
     client: Client,
-    status: EventStatus | None = None,
+    status: IngestStatus | None = None,
     provider: str | None = None,
     device_imei: str | None = None,
     cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict:
-    page = CURSOR.fullmatch(cursor) if cursor else None
-    if cursor and not page:
-        raise ApiError(400, "invalid_parameter", "cursor must be a next_cursor value from a previous page")
     filters = ["provider = any(%s)"]
     params: list[Any] = [client.allowed_providers]
     for condition, value in (("status = %s", status), ("device_imei = %s", device_imei), ("provider = %s", provider)):
         if value:
             filters.append(condition)
             params.append(value)
-    if page:
-        filters.append("(received_at, id) < (%s::timestamptz, %s::uuid)")
-        params += [page[1], page[2]]
+    if cursor:
+        filters.append("(received_at, id) < (%s, %s)")
+        params += parse_cursor(cursor)
     rows = conn.execute(
         "select id::text, received_at, received_at::text || '|' || id as cursor, request_id, provider, status, device_imei,"
         " device_name, shipment_id, reading_at, issues, duplicate_of::text, processing_ms from ingest_events"
@@ -310,7 +334,7 @@ def parse_time(value: str | None, name: str) -> datetime | None:
         if value.isdigit():
             return datetime.fromtimestamp(int(value) / 1000, UTC)
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (ValueError, OverflowError):
+    except (ValueError, OverflowError, OSError):
         raise ApiError(400, "invalid_parameter", f"{name} must be epoch ms or an ISO timestamp") from None
 
 

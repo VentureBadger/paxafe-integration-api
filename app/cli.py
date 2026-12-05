@@ -2,7 +2,6 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
@@ -85,7 +84,7 @@ def cmd_reprocess(args: argparse.Namespace) -> None:
     )
     with connect(database_url("DATABASE_URL")) as conn:
         summary = reprocess_events(conn, opts)
-    print(json.dumps(asdict(summary), indent=2))
+    print(json.dumps(vars(summary), indent=2))
 
 
 def main(argv: list[str] | None = None) -> None:

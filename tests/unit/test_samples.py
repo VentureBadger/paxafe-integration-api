@@ -79,6 +79,11 @@ class TestReferenceExample:
     def test_location_record_equals_the_schema_example_exactly(self):
         assert first(self.result).location == LOCATION_EXAMPLE
 
+    def test_integer_fields_are_ints_not_floats(self):
+        loc = first(self.result).location
+        assert first(self.result).sensor["timestamp"].__class__ is int
+        assert [type(loc[k]) for k in ("timestamp", "battery_level", "location_accuracy")] == [int, int, int]
+
     def test_keeps_telemetry_paxafe_has_no_field_for(self):
         reading = first(self.result)
         assert reading.probe_temperature == 9.94

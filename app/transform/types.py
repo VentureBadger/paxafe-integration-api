@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Literal, TypedDict
 
 Json = dict[str, Any]
@@ -50,18 +50,7 @@ class Issue:
     reading_index: int | None = None
 
     def to_dict(self) -> Json:
-        d: Json = {
-            "code": self.code,
-            "severity": self.severity,
-            "scope": self.scope,
-            "field": self.field,
-            "message": self.message,
-        }
-        if self.value is not None:
-            d["value"] = self.value
-        if self.reading_index is not None:
-            d["reading_index"] = self.reading_index
-        return d
+        return {k: v for k, v in asdict(self).items() if v is not None}
 
 
 class PxAccelerometer(TypedDict):

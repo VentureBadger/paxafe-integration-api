@@ -109,6 +109,24 @@ class TestWebhook:
     def test_400_for_json_the_database_cannot_hold(self, api, body):
         assert post(api, body).status_code == 400
 
+    @pytest.mark.parametrize(
+        "body",
+        ['{"Temperature": {"Celsius": 1e400}}', '{"DeviceName": "A\\ud800"}'],
+        ids=["infinite-number", "lone-surrogate"],
+    )
+    def test_400_for_values_postgres_cannot_store_and_the_body_is_kept(self, api, conn, body):
+        res = post(api, body)
+        assert (res.status_code, res.json()["error"]) == (400, "invalid_json")
+        assert conn.execute("select status from ingest_events").fetchone()["status"] == "rejected"
+
+    def test_400_for_a_non_numeric_content_length(self, api):
+        res = api.post(
+            "/api/webhook/tive",
+            content="{}",
+            headers={"content-type": "application/json", "x-api-key": KEY, "content-length": "abc"},
+        )
+        assert res.status_code == 400
+
     def test_415_for_a_non_json_content_type(self, api):
         assert post(api, "a=b", {"content-type": "application/x-www-form-urlencoded"}).status_code == 415
 
@@ -172,7 +190,11 @@ class TestReads:
             "/api/events?status=bogus",
             "/api/events/nope",
             "/api/readings?device_imei=x&from=tomorrow",
+            "/api/readings?device_imei=x&from=99999999999999999999",
             "/api/events?limit=0",
+            "/api/events?cursor=2026-13-01 00:00:00%2B00|" + "0" * 36,
+            "/api/events?cursor=2026-01-01 00:00:00%2B00|" + "-" * 36,
+            "/api/events?cursor=٢٠٢٦-01-01 00:00:00%2B00|00000000-0000-0000-0000-000000000000",
         ],
     )
     def test_validates_query_parameters(self, api, path):

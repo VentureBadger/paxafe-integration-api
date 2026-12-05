@@ -59,7 +59,7 @@ def coerce_number(value: Any) -> Coerced:
 
 
 def is_safe_integer(value: Number) -> bool:
-    return float(value).is_integer() and abs(value) <= 2**53 - 1
+    return abs(value) <= 2**53 - 1 and float(value).is_integer()
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

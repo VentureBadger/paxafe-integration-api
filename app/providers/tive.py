@@ -100,11 +100,15 @@ def epoch_to_ms(raw: Json, c: IssueCollector) -> int | None:
         )
         return None
     epoch = int(epoch)
-    unit = "seconds" if epoch < SECONDS_THRESHOLD else "microseconds" if epoch >= MICROS_THRESHOLD else None
-    if unit:
-        message = f"EntryTimeEpoch {epoch} looks like {unit}; converted to milliseconds"
-        c.warn("payload", "TIMESTAMP_UNIT_NORMALIZED", "EntryTimeEpoch", message, epoch)
-    return epoch * 1000 if unit == "seconds" else epoch // 1000 if unit == "microseconds" else epoch
+    if epoch < SECONDS_THRESHOLD:
+        unit, ms = "seconds", epoch * 1000
+    elif epoch >= MICROS_THRESHOLD:
+        unit, ms = "microseconds", epoch // 1000
+    else:
+        return epoch
+    message = f"EntryTimeEpoch {epoch} looks like {unit}; converted to milliseconds"
+    c.warn("payload", "TIMESTAMP_UNIT_NORMALIZED", "EntryTimeEpoch", message, epoch)
+    return ms
 
 
 def resolve_timestamp(raw: Json, now: int, c: IssueCollector) -> int | None:
@@ -211,20 +215,17 @@ def sensor_of(raw: Json, device_id: str, imei: str, ts: int, c: IssueCollector) 
     )
 
 
+ACCURACY_UNITS = (("Meters", 1), ("Kilometers", 1000), ("Miles", 1609.344))
+
+
 def accuracy_meters(loc: Json, c: IssueCollector) -> int | None:
     acc = obj(loc, "Accuracy", "Location.Accuracy", "location", c)
-    meters = num(acc, "Meters", "Location.Accuracy.Meters", "location", c)
-    km = num(acc, "Kilometers", "Location.Accuracy.Kilometers", "location", c) if meters is None else None
-    miles = num(acc, "Miles", "Location.Accuracy.Miles", "location", c) if meters is None and km is None else None
-    value = (
-        meters
-        if meters is not None
-        else km * 1000
-        if km is not None
-        else miles * 1609.344
-        if miles is not None
-        else None
-    )
+    value = None
+    for unit, meters_per_unit in ACCURACY_UNITS:
+        amount = num(acc, unit, f"Location.Accuracy.{unit}", "location", c)
+        if amount is not None:
+            value = amount * meters_per_unit
+            break
     return round_int(in_range(value, ACCURACY_RANGE_M, "Location.Accuracy.Meters", "location", c))
 
 

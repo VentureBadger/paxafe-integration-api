@@ -2,6 +2,7 @@ import hashlib
 import json
 import time
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -169,12 +170,27 @@ def movement_issues(conn: Conn, provider: str, hardware_id: str, readings: list[
 KEY_COLUMNS = ("device_imei", "recorded_at", "provider")
 
 SENSOR_COLUMNS = {
-    "device_imei": "text", "recorded_at": "timestamptz", "provider": "text", "event_id": "uuid", "device_id": "text",
-    "device_type": "text", "temperature_c": "numeric", "probe_temperature_c": "numeric", "humidity_pct": "numeric",
-    "light_lux": "numeric", "accel_x": "numeric", "accel_y": "numeric", "accel_z": "numeric", "accel_magnitude": "numeric",
-    "box_open": "boolean", "shipment_id": "text", "quality_flags": "text[]", "extras": "jsonb", "transform_version": "text",
+    "device_imei": "text",
+    "recorded_at": "timestamptz",
+    "provider": "text",
+    "event_id": "uuid",
+    "device_id": "text",
+    "device_type": "text",
+    "temperature_c": "numeric",
+    "probe_temperature_c": "numeric",
+    "humidity_pct": "numeric",
+    "light_lux": "numeric",
+    "accel_x": "numeric",
+    "accel_y": "numeric",
+    "accel_z": "numeric",
+    "accel_magnitude": "numeric",
+    "box_open": "boolean",
+    "shipment_id": "text",
+    "quality_flags": "text[]",
+    "extras": "jsonb",
+    "transform_version": "text",
     "px_payload": "jsonb",
-}  # fmt: skip
+}
 
 LOCATION_COLUMNS = {
     "device_imei": "text", "recorded_at": "timestamptz", "provider": "text", "event_id": "uuid", "device_id": "text",
@@ -280,13 +296,9 @@ def write_readings(
     return outcomes
 
 
-def flags_for(issues: list[Issue], scope: str, index: int) -> list[str]:
-    relevant = (
-        i.code
-        for i in issues
-        if i.scope in (scope, "payload") and (i.reading_index is None or i.reading_index == index)
-    )
-    return list(dict.fromkeys(relevant))
+def flags_for(issues_by_reading: dict[int | None, list[Issue]], scope: str, index: int) -> list[str]:
+    relevant = issues_by_reading.get(None, []) + issues_by_reading.get(index, [])
+    return list(dict.fromkeys(i.code for i in relevant if i.scope in (scope, "payload")))
 
 
 def upsert_device(conn: Conn, adapter: ProviderAdapter, result: AdapterResult) -> None:
@@ -346,6 +358,9 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
 
     issues += movement_issues(conn, adapter.provider, hardware_id, result.readings)
     shipment_id = result.shipment.shipment_id if result.shipment else None
+    issues_by_reading: dict[int | None, list[Issue]] = defaultdict(list)
+    for issue in issues:
+        issues_by_reading[issue.reading_index].append(issue)
 
     def common(record: Json, scope: str, index: int) -> Json:
         return {
@@ -354,7 +369,7 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
             "provider": record["provider"],
             "event_id": event_id,
             "shipment_id": shipment_id,
-            "quality_flags": flags_for(issues, scope, index),
+            "quality_flags": flags_for(issues_by_reading, scope, index),
             "transform_version": adapter.transform_version,
             "px_payload": record,
         }

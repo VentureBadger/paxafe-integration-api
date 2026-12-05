@@ -3,14 +3,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import psycopg
-from psycopg import sql
 
 from .db import Conn
 from .ingest import event_columns, persist_result, run_adapter, set_timeouts
 from .providers import adapter_for_provider
 from .transform.common import iso, to_ms
 
-PAGE_SIZE = 500
+PAGE_SIZE = 100
 
 
 @dataclass(frozen=True)
@@ -65,11 +64,8 @@ def fetch_page(conn: Conn, opts: ReprocessOptions, after: dict | None, size: int
 
 
 def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
-    """Replays stored raw payloads through the current adapters, one transaction per event.
-
-    Each event replays with its original receive time as "now" so time-relative checks give the answers they gave at
-    receipt. Orphaned readings are counted, never deleted: removing regulated data is a human decision.
-    """
+    # Each event replays with its original receive time as "now", so time-relative checks give the answers they gave
+    # at receipt. Orphaned readings are counted, never deleted: removing regulated data is a human decision.
     summary = ReprocessSummary(dry_run=opts.dry_run)
 
     def replay(ev: dict) -> None:
@@ -96,9 +92,9 @@ def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
         summary.orphaned_readings += orphans["orphans"] if orphans else 0
 
         columns = event_columns(adapter, result, persisted)
-        assignments = sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(c)) for c in columns)
+        assignments = ", ".join(f"{c} = %s" for c in columns)
         conn.execute(
-            sql.SQL("update ingest_events set {}, reprocessed_at = now() where id = %s").format(assignments),
+            f"update ingest_events set {assignments}, reprocessed_at = now() where id = %s",
             [*columns.values(), ev["id"]],
         )
         if persisted.status != ev["status"]:
@@ -108,14 +104,15 @@ def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
             raise psycopg.Rollback()
 
     after = None
-    remaining = opts.limit if opts.limit is not None else float("inf")
-    while remaining > 0:
-        page = fetch_page(conn, opts, after, int(min(PAGE_SIZE, remaining)))
+    seen = 0
+    while opts.limit is None or seen < opts.limit:
+        size = PAGE_SIZE if opts.limit is None else min(PAGE_SIZE, opts.limit - seen)
+        page = fetch_page(conn, opts, after, size)
         if not page:
             break
         for ev in page:
             with conn.transaction():
                 replay(ev)
         after = page[-1]
-        remaining -= len(page)
+        seen += len(page)
     return summary

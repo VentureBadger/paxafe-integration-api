@@ -304,3 +304,22 @@ class TestShipment:
     def test_warns_when_shipment_names_a_different_tracker(self):
         assert codes(run(Shipment={"Id": "S", "DeviceId": "866088073468439"})) == ["SHIPMENT_DEVICE_MISMATCH"]
         assert codes(run(Shipment={"Id": "S", "DeviceId": "863257063350583"})) == []
+
+
+class TestValuesPythonCannotRepresent:
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"EntryTimeEpoch": 10**18},
+            {"EntryTimeEpoch": 10**18, "EntryTimeUtc": "2025-02-10T19:27:26Z"},
+            {"EntryTimeEpoch": MISSING, "EntryTimeUtc": "0001-01-01T00:00:00+01:00"},
+            {"EntryTimeEpoch": MISSING, "EntryTimeUtc": "9999-12-31T23:59:00-01:00"},
+            {"DeviceId": 10**400},
+        ],
+    )
+    def test_rejected_instead_of_crashing(self, override):
+        assert run(**override).status == "rejected"
+
+    @pytest.mark.parametrize("value", [-327.67, -3276.7])
+    def test_scaled_minus_32767_is_a_sentinel(self, value):
+        assert codes(run(Temperature={"Celsius": value})) == ["SENSOR_SENTINEL_VALUE"]

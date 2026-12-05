@@ -148,3 +148,8 @@ def test_invalid_upload_fix_keeps_every_sensor_reading():
     assert (result.status, len(result.readings)) == ("partial", 5)
     assert all(r.location is None for r in result.readings)
     assert "INVALID_COORDINATES" in codes(result)
+
+
+def test_rows_at_times_python_cannot_represent_are_dropped_not_crashed_on():
+    assert run(uploadLocation=None, **series([[41, 45, 5]] * 2, intervalSeconds=10**12)).status == "partial"
+    assert run(uploadLocation=None, **series([[41, 45, 5]], start="9999-12-31T23:59:00-01:00")).status == "rejected"

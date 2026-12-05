@@ -82,7 +82,7 @@ Every endpoint except `/api/health` requires `X-API-Key` (or `Authorization: Bea
 | `GET` | `/api/readings?device_imei=\|device_id=\|shipment_id=&provider=&from=&to=&limit=` | Stored PAXAFE records. One of the three filters is required. |
 | `GET` | `/api/health` | Liveness and database readiness |
 
-Read endpoints only return data from providers the key is scoped to.
+Read endpoints only return data from providers the key is scoped to. The `provider` filter takes the display name (`Tive`, `Elpro`), not the URL slug.
 
 ### Webhook response
 
@@ -124,7 +124,7 @@ The delivery's `status` is `accepted` or `partial` if anything was stored, other
 | `200` | `accepted`, `partial`, `duplicate`, `conflict` | No |
 | `207` | Batch: one result per item. An item that hit a transient error has `status: "error"`, `retry: true`. | Only those items |
 | `422` | `rejected`: no usable identity or timestamp, or a value the database refused. The raw payload is stored. | No |
-| `400` | Invalid JSON, nesting deeper than 32, a U+0000 character, or a batch outside 1–100. The raw body is stored. | No |
+| `400` | Invalid JSON (including numbers too large to store, U+0000 or unpaired surrogates, nesting deeper than 32), which is stored as raw text; or a batch outside 1–100 | No |
 | `413` / `415` | Body over 256 KB / not JSON | No |
 | `401` / `403` / `404` | Bad key / key not scoped to the provider / unknown provider | No |
 | `503` + `Retry-After` | Database unavailable. Nothing from this delivery was committed. | Yes |
@@ -156,7 +156,7 @@ Fields PAXAFE has no slot for are kept: the probe temperature in `sensor_reading
 
 **Bounds exist for storage, not judgement.** Every numeric field has a range that fits its column. Out-of-range values become null with a `VALUE_OUT_OF_RANGE` warning, instead of failing the insert. Alerting thresholds such as 2–8 °C belong downstream.
 
-**Rounding** is half away from zero: `-0.5625` becomes `-0.563`, as the PAXAFE example expects. `Math.round` would give `-0.562`.
+**Rounding** is half away from zero: `-0.5625` becomes `-0.563`, as the PAXAFE example expects. Python's built-in `round()` would give `-0.562`.
 
 **Address:** `FormattedAddress` is read right to left: a country (if the last part has no digits), then `ST 12345` or a postal code, then the locality. Parts it can't classify stay null, and `street` is never guessed, matching the PAXAFE example. `full_address` always holds the original.
 
@@ -223,7 +223,7 @@ At higher volume, I'd have the webhook insert the raw event and enqueue it in th
 | record error | That record is dropped, the other kept; `partial` | latitude 95, (0, 0), missing Location, a malformed logger row |
 | warning | Value nulled or corrected and flagged | sentinels, out-of-range values, numeric strings, epoch in seconds |
 
-Every delivery is in `ingest_events`, including unparseable bodies. Issue codes are also stored per reading (`quality_flags`), so "temperatures that came from a coerced value" is one query.
+Every delivery that passes authentication and the size check is in `ingest_events`, including unparseable bodies. Issue codes are also stored per reading (`quality_flags`), so "temperatures that came from a coerced value" is one query.
 
 ### Idempotency
 
@@ -241,7 +241,7 @@ uv run paxafe reprocess --since 2026-12-01 --until 2026-12-05 --limit 1000
 uv run paxafe reprocess --event <uuid> --event <uuid>
 ```
 
-Reprocessing uses the same first-write-wins upsert. It updates a row only if this event owns it, never another event's row. A previously rejected event can become accepted. Readings a new mapping no longer produces are reported, not deleted. It pages through history in batches of 500, one transaction per event. This review bumped both adapters to `@2` (street null, new bounds), so `--stale` would regenerate every older row.
+Reprocessing uses the same first-write-wins upsert. It updates a row only if this event owns it, never another event's row. A previously rejected event can become accepted. Readings a new mapping no longer produces are reported, not deleted. It pages through history in batches of 100, one transaction per event.
 
 One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is computed against the fixes that existed when a reading arrived, so out-of-order arrivals can change it. In production I'd re-check a device's neighbouring fixes when a late reading lands.
 
@@ -255,11 +255,11 @@ One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is com
 | `shipments` | Merged with `COALESCE`, so a sparse payload can't erase known fields |
 | `api_clients` | SHA-256 hash of each key, `allowed_providers`, revocation, `last_used_at` (written at most once a minute) |
 
-At scale, the reading and event tables would be range-partitioned by month with a retention policy. At 5,000 devices reporting every 10 minutes, the event and reading tables grow by roughly 4–5 GB a day.
+At scale, the reading and event tables would be range-partitioned by month with a retention policy. At 5,000 devices reporting every 10 minutes, measured row sizes give roughly 2 GB a day across the event and reading tables.
 
 ## Deployment (Vercel + Supabase)
 
-1. Create the Supabase project in the region closest to the Vercel functions (for example `us-east-1` with Vercel's `iad1`); every webhook makes several round trips to the database.
+1. Create the Supabase project in the region `vercel.json` pins the functions to (`iad1`, which is `us-east-1`), or change `regions` to match. Every webhook makes about 15 round trips to the database.
 2. Run migrations over the direct or session connection (DDL needs a session): `MIGRATION_DATABASE_URL=postgresql://…:5432/postgres uv run paxafe migrate`
 3. Create keys: `uv run paxafe apikey-create "Tive webhook"` (Tive only by default) and `uv run paxafe apikey-create "Mock sender" --providers Tive,Elpro`.
 4. On Vercel, set `DATABASE_URL` to the transaction pooler (port 6543); connections use `prepare_threshold=None` for it, and the pool size is `DB_POOL_MAX` (default 5).
@@ -279,7 +279,7 @@ At scale, the reading and event tables would be range-partitioned by month with 
 
 ### Logging
 
-Every request writes exactly one JSON line to stdout, which Vercel collects:
+Every `/api/*` request except the health check writes exactly one JSON line (errors to stderr, the rest to stdout), which Vercel collects:
 
 ```json
 {"level":"info","msg":"webhook","time":"…","request_id":"…","method":"POST","path":"/api/webhook/tive","status":200,"ms":38,
@@ -323,3 +323,4 @@ RLS is on with no policies, and a second migration revokes every grant Supabase 
 - The queue described above, with a dead-letter view on `status = 'rejected'`.
 - HMAC signature verification if Tive can sign deliveries, and per-client rate limiting.
 - Per-provider data-quality reporting from `ingest_events.issues`: the feedback you take to a vendor.
+- For logger re-uploads, `on conflict do nothing` on the live path (the reprocess path still needs `do update`): today every repeated row is locked and re-checked. Large uploads could also return outcome counts instead of every record.

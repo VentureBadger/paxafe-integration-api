@@ -1,3 +1,5 @@
+import json
+
 from app.ingest import ingest_payload
 from app.providers import elpro_adapter, tive_adapter
 from app.reprocess import ReprocessOptions, reprocess_events
@@ -148,3 +150,15 @@ class TestReprocessing:
         ingest_all_samples(conn)
         assert reprocess_events(conn, ReprocessOptions()).events == 14
         assert reprocess_events(conn, ReprocessOptions(limit=5)).events == 5
+
+
+def test_cli_reprocess_prints_its_summary(conn, monkeypatch, capsys):
+    from app.cli import main
+    from tests.integration.conftest import TEST_DATABASE_URL
+
+    ingest_all_samples(conn)
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
+    monkeypatch.delenv("MIGRATION_DATABASE_URL", raising=False)
+    main(["reprocess", "--dry-run"])
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["dry_run"], summary["events"]) == (True, 14)
