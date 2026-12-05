@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashApiKey } from "@/lib/auth";
 import samples from "../fixtures/sample-tive-payloads.json";
 import { connect, resetDatabase, TEST_DATABASE_URL } from "./db";
@@ -255,6 +255,34 @@ describe("GET /api/health", () => {
   it("reports database connectivity", async () => {
     const res = await health();
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ status: "ok", database: "ok" });
+    expect(await res.json()).toMatchObject({ status: "ok", database: "ok", schema: expect.stringMatching(/^\d{14}_/) });
+  });
+});
+
+describe("request logging", () => {
+  const linesDuring = async (work: () => Promise<unknown>) => {
+    const spies = (["log", "warn", "error"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+    try {
+      await work();
+      return spies.flatMap((s) => s.mock.calls.map((c) => JSON.parse(String(c[0]))));
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+  };
+
+  it("writes exactly one access line per webhook, carrying the ingest result", async () => {
+    const lines = await linesDuring(() => post(sample("Standard Temperature Shipment"), { "x-request-id": "log-test-1" }));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      level: "info", msg: "webhook", request_id: "log-test-1", method: "POST", path: "/api/webhook/tive",
+      status: 200, client: "test", provider: "Tive", ingest_status: "accepted", readings: 1,
+    });
+    expect(lines[0].ms).toEqual(expect.any(Number));
+  });
+
+  it("logs rejected keys as warnings and never logs the key", async () => {
+    const lines = await linesDuring(() => post({}, { "x-api-key": "pxf_wrong_key_that_should_not_appear" }));
+    expect(lines).toEqual([expect.objectContaining({ level: "warn", status: 401, client: null })]);
+    expect(JSON.stringify(lines)).not.toContain("pxf_wrong_key");
   });
 });

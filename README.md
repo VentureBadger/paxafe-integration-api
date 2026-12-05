@@ -40,7 +40,7 @@ curl -X POST localhost:3100/api/webhook/tive \
 
 ```bash
 npm run test:unit   # 182 tests, no database needed
-npm test            # 227 tests: unit + integration against the paxafe_test database
+npm test            # 232 tests: unit + integration against the paxafe_test database
 npm run typecheck && npm run lint
 ```
 
@@ -53,9 +53,10 @@ npm run typecheck && npm run lint
 | `unit/numbers.test.ts`, `address.test.ts` | Rounding, numeric coercion, haversine, address parsing |
 | `integration/ingest.test.ts` | Real Postgres: samples replayed in order, exact replays, 5 concurrent identical deliveries, registry lookups, rename ordering, rollback, database-refused values recorded as 422 |
 | `integration/http.test.ts` | Route handlers: every status code, batches, body limits, provider scoping on writes and reads, cursor pagination |
+| `integration/migrate.test.ts` | The migration runner: racing runners, reruns, edited-migration detection, Supabase role grants revoked |
 | `integration/multi-provider.test.ts` | Logger re-uploads (duplicate vs conflict), per-row flags, provider-scoped identity and replay, every reprocessing path |
 
-CI runs lint, typecheck, all tests against a Postgres service container, and a production build.
+CI runs lint, typecheck, all tests against a Postgres service container, and a production build, then applies migrations to production on `main` (see Operations).
 
 ## API
 
@@ -242,18 +243,54 @@ One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is com
 | `shipments` | Merged with `COALESCE`, so a sparse payload can't erase known fields |
 | `api_clients` | SHA-256 hash of each key, `allowed_providers`, revocation, `last_used_at` (written at most once a minute) |
 
-RLS is enabled with no policies on every table, so Supabase's anon REST API can't read anything. The service connects as the table owner.
-
 At scale, the reading and event tables would be range-partitioned by month with a retention policy. At 5,000 devices reporting every 10 minutes, the event and reading tables grow by roughly 4–5 GB a day.
 
 ## Deployment (Vercel + Supabase)
 
-1. Create a Supabase project and run migrations over the direct or session connection (DDL needs a session): `MIGRATION_DATABASE_URL=postgres://…:5432/postgres npm run db:migrate`
-2. Create keys: `npm run apikey:create -- "Tive webhook"` (Tive only by default) and `npm run apikey:create -- "Mock sender" --providers Tive,Elpro`.
-3. On Vercel, set `DATABASE_URL` to the transaction pooler (port 6543); the client uses `prepare: false` for it.
-4. Check `curl https://<api>.vercel.app/api/health`.
+1. Create the Supabase project in the region closest to the Vercel functions (for example `us-east-1` with Vercel's `iad1`); every webhook makes several round trips to the database.
+2. Run migrations over the direct or session connection (DDL needs a session): `MIGRATION_DATABASE_URL=postgres://…:5432/postgres npm run db:migrate`
+3. Create keys: `npm run apikey:create -- "Tive webhook"` (Tive only by default) and `npm run apikey:create -- "Mock sender" --providers Tive,Elpro`.
+4. On Vercel, set `DATABASE_URL` to the transaction pooler (port 6543); the client uses `prepare: false` for it.
+5. Check `curl https://<api>.vercel.app/api/health`: it reports the database and the latest applied migration.
 
-Logs are one JSON line per request (request id, client, status, issue codes, latency).
+## Operations
+
+### Migrations
+
+- Forward-only SQL files in `supabase/migrations`, applied in name order by `npm run db:migrate` and recorded in `schema_migrations` with a SHA-256 checksum. Use this runner, not `supabase db push`: the two keep separate histories.
+- Safe to run concurrently: an advisory lock serializes runners, and each file is applied in its own transaction with its version row, so a failure leaves nothing half-applied.
+- Editing a migration that was already applied stops the runner with an error. Fix forward with a new file.
+- DDL runs with `lock_timeout = 5s`, so a migration waiting on a busy table fails instead of queueing every webhook behind it. Rerun it at a quieter moment, or split it.
+- In CI, the `migrate-production` job applies migrations after tests pass on `main`, using the `MIGRATION_DATABASE_URL` secret of the `production` environment (it does nothing until that secret exists). Vercel deploys the same commit in parallel, so every migration must work with both the old and the new code: add columns as nullable, backfill, and only drop or tighten in a later release (expand, then contract).
+- Rollback: promote the previous Vercel deployment; the schema stays, which expand-then-contract makes safe. A bad migration is undone by a new one. Data recovery relies on Supabase backups; enable point-in-time recovery for production.
+- Indexes on large tables need `create index concurrently`, which cannot run in a transaction; run those by hand and record them in a migration with `if not exists`.
+
+### Logging
+
+Every request writes exactly one JSON line to stdout, which Vercel collects:
+
+```json
+{"level":"info","msg":"webhook","time":"…","request_id":"…","method":"POST","path":"/api/webhook/tive","status":200,"ms":38,
+ "client":"Tive webhook","provider":"Tive","event_id":"…","ingest_status":"partial","readings":1,"issue_codes":["MISSING_LOCATION"]}
+```
+
+- `level` follows the HTTP status: `error` for 5xx, `warn` for 4xx (including 401s, so key misuse is visible), `info` otherwise.
+- Unexpected errors add a second `error` line with the message, SQLSTATE `code` and stack.
+- `request_id` is echoed from `X-Request-Id` when the sender provides one, returned in the response header, and stored on the event, so one id ties the sender's log, our log line and the database row together. Batch items use `<request_id>:<index>`.
+- Never logged: API keys, payload contents, coordinates. Payloads live in `ingest_events`, behind the database's access control.
+- For alerting, add a Vercel log drain (Datadog, Axiom, Better Stack) and alert on: any `status >= 500`, the share of `ingest_status = "rejected"` per provider, p95 of `ms`, and an uptime check on `/api/health`.
+
+### Timeouts
+
+Each ingest and reprocess transaction sets `statement_timeout = 10s` and `lock_timeout = 5s` in its first statement. A stuck lock therefore becomes a quick 503 that Tive retries, instead of a request hanging until Vercel kills the function at 30 s. Connections time out after 10 s.
+
+### API keys
+
+Create with `npm run apikey:create`, which prints the key once and stores only its hash. Rotate by creating a new key, switching the sender to it, then `npm run apikey:revoke -- <prefix>` (the 8-character prefix printed at creation). Revocation applies on the next request.
+
+### Database access
+
+RLS is on with no policies, and a second migration revokes every grant Supabase gives its `anon` and `authenticated` roles, including default grants on future tables. Supabase's REST API therefore cannot read or write anything. The service connects as the table owner.
 
 ## Assumptions
 

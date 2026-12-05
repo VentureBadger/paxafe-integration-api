@@ -6,6 +6,7 @@ export interface RequestScope {
   requestId: string;
   sql: Sql;
   client: ApiClient;
+  logFields: Record<string, unknown>;
 }
 
 export function json(body: unknown, status: number, requestId: string, headers: Record<string, string> = {}) {
@@ -32,19 +33,38 @@ function requestIdFrom(req: Request): string {
   return incoming && /^[\w.-]{1,100}$/.test(incoming) ? incoming : randomUUID();
 }
 
+export function errorFields(err: unknown) {
+  const e = err as { code?: unknown; stack?: string };
+  return { err: String(err), code: typeof e?.code === "string" ? e.code : undefined, stack: e?.stack };
+}
+
 export function authed<Ctx>(name: string, handler: (req: Request, scope: RequestScope, ctx: Ctx) => Promise<Response>) {
   return async (req: Request, ctx?: Ctx): Promise<Response> => {
+    const started = Date.now();
     const requestId = requestIdFrom(req);
+    const logFields: Record<string, unknown> = {};
+    let client: ApiClient | null = null;
+    let res: Response;
     try {
       const sql = getSql();
-      const client = await authenticate(sql, req.headers);
-      if (!client) {
-        return problem(401, "unauthorized", "Missing or invalid API key (send X-API-Key)", requestId, {}, { "www-authenticate": 'Bearer realm="paxafe"' });
-      }
-      return await handler(req, { requestId, sql, client }, ctx as Ctx);
+      client = await authenticate(sql, req.headers);
+      res = client
+        ? await handler(req, { requestId, sql, client, logFields }, ctx as Ctx)
+        : problem(401, "unauthorized", "Missing or invalid API key (send X-API-Key)", requestId, {}, { "www-authenticate": 'Bearer realm="paxafe"' });
     } catch (err) {
-      log("error", `${name} failed`, { request_id: requestId, err: String(err), stack: (err as Error).stack });
-      return serviceUnavailable(requestId);
+      log("error", `${name} failed`, { request_id: requestId, ...errorFields(err) });
+      res = serviceUnavailable(requestId);
     }
+    log(res.status >= 500 ? "error" : res.status >= 400 ? "warn" : "info", name, {
+      request_id: requestId,
+      method: req.method,
+      path: new URL(req.url).pathname,
+      status: res.status,
+      ms: Date.now() - started,
+      client: client?.name ?? null,
+      ...logFields,
+    });
+    return res;
   };
 }
+

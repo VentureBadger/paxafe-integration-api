@@ -14,6 +14,7 @@
     "db:up": "docker compose up -d --wait",
     "db:migrate": "tsx --env-file-if-exists=.env scripts/migrate.ts",
     "apikey:create": "tsx --env-file-if-exists=.env scripts/create-api-key.ts",
+    "apikey:revoke": "tsx --env-file-if-exists=.env scripts/revoke-api-key.ts",
     "reprocess": "tsx --env-file-if-exists=.env scripts/reprocess.ts"
   },
   "dependencies": {
@@ -36,6 +37,6 @@
     "vitest": "^5.1.2"
   },
   "engines": {
-    "node": ">=20"
+    "node": "22.x"
   }
 }

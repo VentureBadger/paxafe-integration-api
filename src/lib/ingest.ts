@@ -7,6 +7,8 @@ import type { Issue, IssueScope, PxLocation, PxSensor } from "./transform/types"
 
 const MAX_PLAUSIBLE_SPEED_KMH = 1000;
 const MIN_SPEED_WINDOW_MS = 60_000;
+export const TX_STATEMENT_TIMEOUT = "10s";
+export const TX_LOCK_TIMEOUT = "5s";
 
 export type IngestStatus = "accepted" | "partial" | "duplicate" | "conflict" | "rejected";
 export type WriteOutcome = "inserted" | "updated" | "unchanged" | "duplicate" | "conflict" | "dropped";
@@ -386,7 +388,10 @@ export async function ingestPayload(sql: Sql, adapter: ProviderAdapter, raw: unk
   try {
     return await inTransaction(sql, async (tx): Promise<IngestResponse> => {
       // Identical deliveries racing each other queue here, so exactly one of them is processed.
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`${adapter.provider}:${hash}`}, 0))`;
+      await tx`
+        select set_config('statement_timeout', ${TX_STATEMENT_TIMEOUT}, true), set_config('lock_timeout', ${TX_LOCK_TIMEOUT}, true),
+               pg_advisory_xact_lock(hashtextextended(${`${adapter.provider}:${hash}`}, 0))
+      `;
       const [prior] = await tx<{ id: string }[]>`
         select id from ingest_events
         where provider = ${adapter.provider} and payload_sha256 = ${hash} and status in ('accepted', 'partial')

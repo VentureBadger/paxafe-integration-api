@@ -1,4 +1,4 @@
-import { authed, json, log, problem } from "@/lib/http";
+import { authed, errorFields, json, log, problem } from "@/lib/http";
 import { httpStatusFor, ingestPayload, recordUnparseableBody } from "@/lib/ingest";
 import { ADAPTERS, adapterForSlug } from "@/lib/providers";
 
@@ -29,15 +29,14 @@ function parseBody(body: string): { value: unknown } | { error: string } {
   }
 }
 
-export const POST = authed("webhook", async (req, { requestId, sql, client }, ctx: { params: Promise<{ provider: string }> }) => {
-  const started = Date.now();
+export const POST = authed("webhook", async (req, { requestId, sql, client, logFields }, ctx: { params: Promise<{ provider: string }> }) => {
   const { provider: slug } = await ctx.params;
   const adapter = adapterForSlug(slug);
   if (!adapter) {
     return problem(404, "unknown_provider", `No adapter for "${slug}"`, requestId, { providers: ADAPTERS.map((a) => a.slug) });
   }
+  logFields.provider = adapter.provider;
   if (!client.allowed_providers.includes(adapter.provider)) {
-    log("warn", "provider not allowed for key", { request_id: requestId, client: client.name, provider: adapter.provider });
     return problem(403, "forbidden", `This API key may not post ${adapter.provider} data`, requestId);
   }
 
@@ -54,23 +53,20 @@ export const POST = authed("webhook", async (req, { requestId, sql, client }, ct
   const parsed = parseBody(body);
   if ("error" in parsed) {
     const eventId = await recordUnparseableBody(sql, adapter.provider, body, ingestCtx, parsed.error).catch((err) => {
-      log("error", "failed to record unparseable body", { request_id: requestId, err: String(err) });
+      log("error", "failed to record unparseable body", { request_id: requestId, ...errorFields(err) });
       return undefined;
     });
+    logFields.event_id = eventId;
     return problem(400, "invalid_json", parsed.error, requestId, eventId ? { event_id: eventId } : {});
   }
 
   if (!Array.isArray(parsed.value)) {
     const result = await ingestPayload(sql, adapter, parsed.value, ingestCtx);
-    log(result.status === "rejected" ? "warn" : "info", "payload ingested", {
-      request_id: requestId,
-      provider: adapter.provider,
-      client: client.name,
+    Object.assign(logFields, {
       event_id: result.event_id,
-      status: result.status,
+      ingest_status: result.status,
       readings: result.readings.length,
       issue_codes: [...new Set(result.issues.map((i) => i.code))],
-      ms: Date.now() - started,
     });
     return json(result, httpStatusFor(result.status), requestId);
   }
@@ -84,12 +80,12 @@ export const POST = authed("webhook", async (req, { requestId, sql, client }, ct
     try {
       results.push(await ingestPayload(sql, adapter, item, { ...ingestCtx, requestId: itemRequestId }));
     } catch (err) {
-      log("error", "batch item failed", { request_id: itemRequestId, err: String(err) });
+      log("error", "batch item failed", { request_id: itemRequestId, ...errorFields(err) });
       results.push({ request_id: itemRequestId, status: "error" as const, error: "service_unavailable", retry: true });
     }
   }
   const summary: Record<string, number> = {};
   for (const r of results) summary[r.status] = (summary[r.status] ?? 0) + 1;
-  log("info", "batch ingested", { request_id: requestId, provider: adapter.provider, client: client.name, summary, ms: Date.now() - started });
+  Object.assign(logFields, { batch: results.length, summary });
   return json({ request_id: requestId, count: results.length, summary, results }, 207, requestId);
 });

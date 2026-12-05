@@ -1,5 +1,5 @@
 import { inTransaction, type Sql } from "./db/client";
-import { eventColumns, persistResult, runAdapter, type IngestStatus, type WriteOutcome } from "./ingest";
+import { eventColumns, persistResult, runAdapter, TX_LOCK_TIMEOUT, TX_STATEMENT_TIMEOUT, type IngestStatus, type WriteOutcome } from "./ingest";
 import { adapterForProvider } from "./providers";
 
 export interface ReprocessOptions {
@@ -69,6 +69,7 @@ export async function reprocessEvents(sql: Sql, opts: ReprocessOptions = {}): Pr
       summary.skipped++;
       return;
     }
+    await tx`select set_config('statement_timeout', ${TX_STATEMENT_TIMEOUT}, true), set_config('lock_timeout', ${TX_LOCK_TIMEOUT}, true)`;
     const result = await runAdapter(tx, adapter, ev.raw_payload, ev.received_at.getTime());
     const persisted = await persistResult(tx, adapter, result, ev.id);
     for (const r of persisted.readings) {
