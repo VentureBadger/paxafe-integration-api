@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 import uuid
@@ -299,3 +300,32 @@ def test_tive_deliveries_must_be_signed_once_a_secret_is_set(api, monkeypatch):
     assert post(api, body).json()["error"] == "invalid_signature"
     signed = post(api, body, {"x-tive-signature": f"t={t},v1={tive_signature('s3cret', t, body.encode())}"})
     assert signed.status_code == 200
+
+
+def test_a_client_that_disconnects_mid_body_is_not_a_server_error(api, caplog):
+    sent = []
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [(b"x-api-key", KEY.encode()), (b"content-type", b"application/json"), (b"content-length", b"10")]
+    scope = {"type": "http", "method": "POST", "path": "/api/webhook/tive", "headers": headers, "query_string": b""}
+    asyncio.run(
+        app(
+            scope
+            | {
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "scheme": "http",
+                "server": ("t", 80),
+                "client": ("c", 1),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+    )
+    assert sent[0]["status"] == 499

@@ -7,7 +7,7 @@ import psycopg
 
 from .db import Conn, where
 from .ingest import event_columns, persist_result, run_adapter, set_timeouts
-from .providers import ADAPTERS, adapter_for_provider
+from .providers import ADAPTERS
 from .transform.common import iso, to_ms
 
 PAGE_SIZE = 100
@@ -28,7 +28,6 @@ class ReprocessOptions:
 class ReprocessSummary:
     dry_run: bool
     events: int = 0
-    skipped: int = 0
     status_changes: Counter = field(default_factory=Counter)
     sensor: Counter = field(default_factory=Counter)
     location: Counter = field(default_factory=Counter)
@@ -45,6 +44,7 @@ def stale_condition(opts: ReprocessOptions) -> tuple[str, tuple | None]:
 def fetch_page(conn: Conn, opts: ReprocessOptions, after: dict | None, size: int) -> list[dict]:
     filters, params = where(
         ("provider = %s", opts.provider),
+        ("provider = any(%s)", [a.provider for a in ADAPTERS]),
         stale_condition(opts),
         ("received_at >= %s", opts.since),
         ("received_at < %s", opts.until),
@@ -60,12 +60,10 @@ def fetch_page(conn: Conn, opts: ReprocessOptions, after: dict | None, size: int
 
 def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
     summary = ReprocessSummary(dry_run=opts.dry_run)
+    adapters = {a.provider: a for a in ADAPTERS}
 
     def replay(ev: dict) -> None:
-        adapter = adapter_for_provider(ev["provider"])
-        if not adapter:
-            summary.skipped += 1
-            return
+        adapter = adapters[ev["provider"]]
         set_timeouts(conn)
         result = run_adapter(conn, adapter, ev["raw_payload"], now=to_ms(ev["received_at"]))
         persisted = persist_result(conn, adapter, result, ev["id"])

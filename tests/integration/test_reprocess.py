@@ -43,6 +43,15 @@ class TestReprocessing:
         )
         assert reprocess_events(conn, ReprocessOptions(stale_only=True)).events == 0
 
+    def test_events_from_a_provider_without_an_adapter_are_left_alone(self, conn):
+        conn.execute(
+            "insert into ingest_events (request_id, provider, payload_sha256, status, raw_payload, transform_version, received_at)"
+            " values ('old', 'Elpro', 'x', 'accepted', '{}', 'elpro@1', now() - interval '1 year')"
+        )
+        tive(conn, sample("GPS Location Shipment"))
+        conn.execute("update ingest_events set transform_version = 'tive@0' where provider = 'Tive'")
+        assert reprocess_events(conn, ReprocessOptions(stale_only=True, limit=1)).events == 1
+
     def test_stale_events_are_found_whatever_the_limit(self, conn):
         ingest_all_samples(conn)
         conn.execute("update ingest_events set transform_version = 'tive@0' where device_imei = '866088073468440'")

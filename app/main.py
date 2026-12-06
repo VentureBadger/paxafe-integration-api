@@ -11,6 +11,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response
+from starlette.requests import ClientDisconnect
 
 from .auth import ApiClient, authenticate
 from .db import Conn, get_pool, where
@@ -33,7 +34,7 @@ SECURITY_HEADERS = {
 
 app = FastAPI(
     title="PAXAFE Device Integration API",
-    description="Receives tracker and logger data from device providers, validates it, and stores PAXAFE sensor and "
+    description="Receives tracker data from device providers, validates it, and stores PAXAFE sensor and "
     "location records. Every endpoint except /api/health needs an X-API-Key scoped to the provider.",
     version="2.0.0",
 )
@@ -71,6 +72,10 @@ async def request_scope(request: Request, call_next) -> Response:
     request.state.log_fields = {"client": None}
     try:
         response = await call_next(request)
+    except ClientDisconnect:
+        response = problem(
+            request, 499, "client_closed_request", "The client disconnected before sending the whole body"
+        )
     except Exception as err:
         log("error", "request failed", request_id=request.state.request_id, **error_fields(err))
         response = problem(

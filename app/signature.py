@@ -14,8 +14,10 @@ def tive_signature(secret: str, timestamp: str, body: bytes) -> str:
 
 
 def valid_tive_signature(header: str | None, body: bytes, secrets: list[str]) -> bool:
-    parts = dict(p.strip().split("=", 1) for p in (header or "").split(",") if "=" in p)
-    timestamp, signature = parts.get("t"), parts.get("v1")
-    if not timestamp or not signature:
+    parts = [p.strip().split("=", 1) for p in (header or "").split(",") if "=" in p]
+    timestamp = next((v for k, v in parts if k == "t"), None)
+    signatures = [v.encode() for k, v in parts if k == "v1" and v]
+    if not timestamp or not signatures:
         return False
-    return any(hmac.compare_digest(tive_signature(s, timestamp, body), signature) for s in secrets)
+    expected = [tive_signature(s, timestamp, body).encode() for s in secrets]
+    return any(hmac.compare_digest(e, sig) for e in expected for sig in signatures)

@@ -17,3 +17,8 @@ def test_refuses_a_missing_wrong_or_tampered_signature():
     assert not valid_tive_signature(header("other"), BODY, ["s"])
     assert not valid_tive_signature(header("s"), BODY + b" ", ["s"])
     assert not valid_tive_signature(f"t={T}", BODY, ["s"])
+
+
+def test_any_of_several_signatures_may_match_and_odd_bytes_are_just_invalid():
+    assert valid_tive_signature(f"{header('s')},v1=AAAA", BODY, ["s"])
+    assert not valid_tive_signature(f"{header('s')}\u00e9", BODY, ["s"])
