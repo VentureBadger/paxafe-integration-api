@@ -8,27 +8,18 @@ from app.ingest import enforce_contract
 from app.providers import ADAPTERS, tive_adapter
 from app.providers.base import AdapterContext
 from app.transform.contract import contract_errors
-from tests.fixtures import NOW, SAMPLES, elpro_upload
+from tests.fixtures import NOW, SAMPLES
 
 PX_PROVIDERS = ["Paxafe", "Tive", "TagnTrac", "Others", "Elpro", "kn", "peli", "tempmate"]
 CTX = AdapterContext(NOW)
 
 FIXTURES = {
     "tive": [s["payload"] for s in SAMPLES],
-    "elpro": [
-        elpro_upload(),
-        elpro_upload(uploadLocation=None),
-        {k: v for k, v in elpro_upload().items() if k != "loggerName"},
-        elpro_upload(
-            series={"start": "2025-02-10T08:00:00Z", "intervalSeconds": 60, "values": [[40, 50, 4], [40, 50]]}
-        ),
-    ],
 }
 
 JUNK = [
     None, 0, "", "x", True, [], {}, [{}], {"a": {"b": {"c": []}}},
     {"DeviceId": {}, "DeviceName": [], "EntryTimeEpoch": "NaN", "Location": "here"},
-    {"loggerSerial": 12345678, "channels": [None, 1, "x"], "series": {"values": [[{}], None]}},
     {"Temperature": {"Celsius": {"nested": True}}, "Location": {"Latitude": [], "Longitude": {}}},
     {"DeviceId": True, "DeviceName": "X", "EntryTimeEpoch": True, "AccountId": 10**400},
 ]  # fmt: skip
@@ -75,7 +66,7 @@ def test_deterministic(adapter):
 
 def test_enforce_contract_drops_a_record_claiming_another_provider():
     result = tive_adapter.transform(SAMPLES[0]["payload"], CTX)
-    result.readings[0].sensor = result.readings[0].sensor | {"provider": "Elpro"}
+    result.readings[0].sensor = result.readings[0].sensor | {"provider": "TagnTrac"}
     checked = enforce_contract(tive_adapter, result)
     assert (checked.status, checked.readings[0].sensor) == ("partial", None)
     assert (checked.issues[-1].code, checked.issues[-1].scope) == ("CONTRACT_VIOLATION", "sensor")

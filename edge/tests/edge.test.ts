@@ -42,16 +42,9 @@ describe("capture", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("refuses a provider outside the key's scope", async () => {
-    const send = vi.fn(async () => {});
-    const e = { INGEST: { send }, API_URL: "http://api", EDGE_KEY_HASHES: `${KEY_HASH}:elpro` } as unknown as Env;
-    expect((await capture(post({}), e)).status).toBe(403);
-    expect((await capture(post({}, "{}", "/api/webhook/elpro"), e)).status).toBe(202);
-    expect(send).toHaveBeenCalledTimes(1);
-  });
-
   it.each([
-    [`${KEY_HASH} : tive | elpro`, 202],
+    [`${KEY_HASH} : tive `, 202],
+    [`${KEY_HASH}:tive|acme`, 401],
     [`${KEY_HASH}:`, 401],
     [`${KEY_HASH}:tvie`, 401],
   ])("reads the scope %s fail-closed", async (hashes, status) => {
@@ -130,7 +123,7 @@ describe("capture", () => {
 });
 
 describe("deliver", () => {
-  const delivery: Delivery = { provider: "elpro", body: "{}", apiKey: KEY, requestId: "r1", receivedAt: "2026-12-05T00:00:00Z", signature: "t=1,v1=abc" };
+  const delivery: Delivery = { provider: "tive", body: "{}", apiKey: KEY, requestId: "r1", receivedAt: "2026-12-05T00:00:00Z", signature: "t=1,v1=abc" };
   const message = (attempts = 1) => ({ body: delivery, attempts, ack: vi.fn(), retry: vi.fn() }) as unknown as Message<Delivery> & {
     ack: ReturnType<typeof vi.fn>;
     retry: ReturnType<typeof vi.fn>;
@@ -144,7 +137,7 @@ describe("deliver", () => {
     const m = message();
     await deliver(m, env().env);
     const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("http://api/api/webhook/elpro");
+    expect(url).toBe("http://api/api/webhook/tive");
     expect(init.headers).toMatchObject({ "x-api-key": KEY, "x-request-id": "r1", "x-tive-signature": "t=1,v1=abc" });
     expect([m.ack.mock.calls.length, m.retry.mock.calls.length]).toEqual([1, 0]);
   });

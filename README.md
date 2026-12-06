@@ -2,7 +2,7 @@
 
 Receives tracker webhooks, validates them, converts them to PAXAFE sensor and location records, and stores them in Postgres.
 
-The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so I built the Tive integration as the first adapter behind a shared pipeline, and added a second, deliberately different adapter (a passive data logger) to prove the split holds.
+The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so the Tive integration is the first adapter behind a shared pipeline: adding a vendor means adding an adapter, not changing the pipeline.
 
 - Stack: Python 3.12, FastAPI on Vercel, Postgres on Supabase, psycopg 3 with plain SQL, fastjsonschema, pytest
 - Companion app: [`tive-mock-sender`](../tive-mock-sender), in TypeScript and Next.js
@@ -13,7 +13,7 @@ The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so
 |---|---|
 | API | `https://<api>.vercel.app` (health: `/api/health`) |
 | Mock sender | `https://<sender>.vercel.app` (password shared separately) |
-| Test API key | shared separately; scoped to Tive and Elpro |
+| Test API key | shared separately; scoped to Tive |
 
 ## Quick start (local)
 
@@ -24,7 +24,7 @@ uv sync
 cp .env.example .env
 docker compose up -d           # Postgres 17 on :54329, plus a paxafe_test database
 uv run paxafe migrate
-uv run paxafe apikey-create "Local dev" --providers Tive,Elpro --key pxf_local_dev_key
+uv run paxafe apikey-create "Local dev" --key pxf_local_dev_key
 uv run uvicorn app.main:app --port 3100 --env-file .env --reload
 
 export KEY=pxf_local_dev_key
@@ -42,7 +42,7 @@ curl -X POST localhost:3100/api/webhook/tive \
 |---|---|
 | `app/main.py` | FastAPI routes, auth and body dependencies, the access-log middleware |
 | `app/ingest.py` | The shared pipeline: replay check, contract check, set-based upserts, the event row |
-| `app/providers/` | `tive.py`, `elpro.py` (pure transforms) and the registry in `__init__.py` |
+| `app/providers/` | `tive.py` (a pure transform), the adapter interface in `base.py` and the registry in `__init__.py` |
 | `app/transform/` | Shared field helpers, rounding, address parsing, the PAXAFE contract check |
 | `app/reprocess.py`, `app/migrate.py` | Replaying stored payloads; the migration runner |
 | `app/cli.py` | `uv run paxafe migrate \| apikey-create \| apikey-revoke \| reprocess` |
@@ -52,8 +52,8 @@ curl -X POST localhost:3100/api/webhook/tive \
 ### Tests
 
 ```bash
-uv run pytest tests/unit   # 196 tests, no database needed
-uv run pytest              # 268 tests: unit + integration against the paxafe_test database
+uv run pytest tests/unit   # 168 tests, no database needed
+uv run pytest              # 234 tests: unit + integration against the paxafe_test database
 uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
 
@@ -61,13 +61,12 @@ uv run ruff check && uv run ruff format --check && uv run mypy app
 |---|---|
 | `unit/test_samples.py` | All 13 provided samples, each with a pinned status, issue codes and the reason. The reference sample produces exactly the two PAXAFE schema examples. |
 | `unit/test_tive_edge_cases.py` | Timestamps (s/ms/µs, UTC fallback, missing offsets, impossible dates), sentinels, ranges, values the database could not store, coordinates, accuracy, IMEI, shipment |
-| `unit/test_elpro.py` | Logger adapter: series expansion, offsets, units, per-row errors, row-accurate issue indexes, future upload times |
 | `unit/test_adapter_conformance.py` | What every adapter must satisfy: contract-valid records, own provider and type, status consistent with output, never throws, deterministic |
 | `unit/test_numbers_and_address.py` | Rounding, numeric coercion, haversine, address parsing |
 | `integration/test_ingest.py` | Real Postgres: samples replayed in order, exact replays, 5 concurrent identical deliveries, registry lookups, rename ordering, rollback, database-refused values recorded as 422 |
-| `integration/test_http.py` | The FastAPI app: every status code, batches, body limits, provider scoping on writes and reads, cursor pagination, one log line per request |
+| `integration/test_http.py` | The FastAPI app: every status code, batches, body limits, provider scoping on writes and reads, a second adapter registered in a test, cursor pagination, one log line per request |
 | `integration/test_migrate.py` | The migration runner: racing runners, reruns, edited-migration detection, Supabase role grants revoked |
-| `integration/test_multi_provider.py` | Logger re-uploads (duplicate vs conflict), per-row flags, provider-scoped identity and replay, every reprocessing path |
+| `integration/test_reprocess.py` | Every reprocessing path: stale versions, recovery, dry runs, paging, never deleting readings |
 
 CI runs ruff, mypy and all tests against a Postgres service container, checks `requirements.txt` matches `uv.lock`, typechecks and tests the edge Worker, then applies migrations to production on `main` (see Operations).
 
@@ -77,13 +76,13 @@ Every endpoint except `/api/health` requires `X-API-Key` (or `Authorization: Bea
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/webhook/{provider}` | One delivery, or an array of up to 100. Providers: `tive`, `elpro`. |
+| `POST` | `/api/webhook/{provider}` | One delivery, or an array of up to 100. Providers: `tive`. |
 | `GET` | `/api/events?status=&provider=&device_imei=&request_id=&limit=&cursor=` | Ingestion log, newest first. Pass `next_cursor` to get the next page. |
 | `GET` | `/api/events/{id}` | One delivery with its raw payload, issues and the records it produced |
 | `GET` | `/api/readings?device_imei=\|device_id=\|shipment_id=&provider=&from=&to=&limit=` | Stored PAXAFE records. One of the three filters is required. |
 | `GET` | `/api/health` | Liveness and database readiness |
 
-Read endpoints only return data from providers the key is scoped to. The `provider` filter takes the display name (`Tive`, `Elpro`), not the URL slug.
+Read endpoints only return data from providers the key is scoped to. The `provider` filter takes the display name (`Tive`), not the URL slug.
 
 ### Webhook response
 
@@ -108,7 +107,7 @@ Read endpoints only return data from providers the key is scoped to. The `provid
 }
 ```
 
-Tive deliveries always have one reading; a logger upload has one per row. Each record's `outcome` is one of:
+A Tive delivery has one reading; a batch has one per item. Each record's `outcome` is one of:
 
 | Outcome | Meaning |
 |---|---|
@@ -194,23 +193,22 @@ An adapter (`app/providers/base.py`) is a pure function: one vendor delivery in,
 | Provider-scoped keys | A leaked Tive key can't write or read another vendor's data |
 | Raw audit log, replay detection | Every vendor retries |
 | Contract check (fastjsonschema, the provided `px-*.json` schemas unmodified) | An adapter bug can't store an off-contract record or claim another provider |
-| Device registry keyed by `(provider, hardware id)` | IMEIs and logger serials are different id spaces |
+| Device registry keyed by `(provider, hardware id)` | Each vendor's hardware ids are a separate id space |
 | First-write-wins storage, movement check, reprocessing | Same semantics for every vendor |
 
-| | Tive | Passive logger (`elpro`) |
-|---|---|---|
-| Identity | 15-digit IMEI | Serial number |
-| Shape | One reading per webhook | One upload = a time series of up to 2,000 rows |
-| Time | Epoch, sometimes in seconds | ISO-8601 with an offset; times without one are rejected as ambiguous |
-| Units | °C | Per channel: °C, °F, K, %RH, lux |
-| Location | Every reading | Only where the upload happened |
-| Redelivery | Exact retries | Re-uploads its whole memory each time |
+### Adding a provider
 
-The logger format is my invention, not Elpro's API; `app/providers/elpro.py` says so. It was chosen to differ from Tive on every axis. Onboarding a real vendor means writing one adapter file, registering it in `providers/__init__.py`, and adding fixtures to the conformance suite. No migrations or route changes.
+Tive is the only adapter today. Elpro, TagnTrac and the other vendors in PAXAFE's `provider` enum would each be:
+
+1. One adapter file in `app/providers/` that maps the vendor's payload to `AdapterResult`.
+2. One line in the registry, `app/providers/__init__.py`. The webhook route, key scoping, reads and reprocessing pick it up from there.
+3. Fixtures in `tests/unit/test_adapter_conformance.py`, which fails until they exist.
+
+No migrations or route changes. `test_a_new_provider_only_needs_its_adapter_registered` registers a second adapter in a test and checks it is routed, scoped and stored apart from Tive. An adapter only maps a payload, so a source that isn't a webhook (polling a vendor API, a file drop, a backfill from Tive's `trackerData`) needs only a small job that passes each payload to `ingest_payload`.
 
 ### Synchronous, one transaction per delivery
 
-The webhook transforms and commits before it responds, so the sender gets an exact result and a 503 is always safe to retry. Writes are set-based: each table gets one `INSERT … SELECT FROM jsonb_to_recordset … ON CONFLICT`, whatever the number of readings. A 2,000-row logger upload takes 10 statements and about 450 ms locally (250 ms for a full re-upload).
+The webhook transforms and commits before it responds, so the sender gets an exact result and a 503 is always safe to retry. Writes are set-based: each table gets one `INSERT … SELECT FROM jsonb_to_recordset … ON CONFLICT`, whatever the number of readings.
 
 Foreign keys on the reading tables are deferred. The event, device and shipment rows are therefore written last, so their row locks are held for milliseconds instead of the whole transaction.
 
@@ -231,7 +229,7 @@ Tive ──► Worker /api/webhook/{provider} ──► Cloudflare Queue ──�
 
 - Capture no longer depends on the database. The Worker accepts the delivery once the queue has it, so a database outage or a slow transaction delays processing instead of losing data. Locally: with the API stopped, deliveries still get 202, and they are stored as soon as it is back.
 - The ingest code is unchanged. The consumer calls the same synchronous endpoint, which is already idempotent (payload hash, first write wins), so the queue's at-least-once redelivery is harmless.
-- The Worker only lets known keys through: `EDGE_KEY_HASHES` is a comma-separated list of SHA-256 key hashes, each optionally followed by its providers (`<hash>:tive|elpro`), so an out-of-scope post gets 403 at the edge instead of a 202. A scope naming an unknown provider, or left empty after the colon, disables the key instead of opening it to every provider. Revoking a key means removing its hash here as well as `apikey-revoke`. If the API still refuses a key (401/403), the message is retried and ends in the dead-letter queue rather than being dropped.
+- The Worker only lets known keys through: `EDGE_KEY_HASHES` is a comma-separated list of SHA-256 key hashes, each optionally followed by its providers (`<hash>:tive`, or `tive|<next provider>`), so an out-of-scope post gets 403 at the edge instead of a 202. A scope naming an unknown provider, or left empty after the colon, disables the key instead of opening it to every provider. Revoking a key means removing its hash here as well as `apikey-revoke`. If the API still refuses a key (401/403), the message is retried and ends in the dead-letter queue rather than being dropped.
 - The key travels inside the queue message, so the API applies the client's full scope. The cost: keys sit in queue and dead-letter messages, readable by anyone with access to the Cloudflare account. Production would enqueue a key hash and have the consumer authenticate with one service key.
 - The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender's "Through the edge queue" scenario does exactly that.
 - The queue is never a single point of failure. If the Worker cannot put a delivery on the queue, it posts it straight to this API and returns the API's own answer, marked `x-ingest-path: direct` (queued deliveries are marked `queued`). Only when the queue and the API are both down does the sender get 503 + `Retry-After`, which Tive retries once. If the Worker itself is down, the runbook step is pointing the Tive webhook back at this API's URL.
@@ -255,7 +253,7 @@ Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx w
 | Scope | Effect | Examples |
 |---|---|---|
 | payload error | Only the raw event is stored; 422 | no IMEI, no timestamp, timestamp > 24 h ahead |
-| record error | That record is dropped, the other kept; `partial` | latitude 95, (0, 0), missing Location, a malformed logger row |
+| record error | That record is dropped, the other kept; `partial` | latitude 95, (0, 0), missing Location |
 | warning | Value nulled or corrected and flagged | sentinels, out-of-range values, numeric strings, epoch in seconds |
 
 Every delivery that passes authentication and the size check is in `ingest_events`, including unparseable bodies. Issue codes are also stored per reading (`quality_flags`), so "temperatures that came from a coerced value" is one query.
@@ -286,7 +284,7 @@ One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is com
 |---|---|
 | `ingest_events` | Append-only: raw payload (or raw body), hash, status, issues, request id, client, timing |
 | `sensor_readings` / `location_readings` | Primary key `(device_imei, recorded_at, provider)`. Typed `numeric` columns at contract precision, `quality_flags`, `transform_version`, and the exact validated record in `px_payload`. |
-| `devices` | Keyed by `(provider, device_imei)`; the column holds an IMEI or a logger serial. Only a newer reading can rename a device. |
+| `devices` | Keyed by `(provider, device_imei)`; the column holds the vendor's hardware id (an IMEI for Tive). Only a newer reading can rename a device. |
 | `shipments` | Merged with `COALESCE`, so a sparse payload can't erase known fields |
 | `api_clients` | SHA-256 hash of each key, `allowed_providers`, revocation, `last_used_at` (written at most once a minute) |
 
@@ -310,7 +308,7 @@ At scale, the reading and event tables would be range-partitioned by month with 
 
 1. Create the Supabase project in the region `vercel.json` pins the functions to (`iad1`, which is `us-east-1`), or change `regions` to match. Every webhook makes about 16 round trips to the database.
 2. Run migrations over the direct or session connection (DDL needs a session): `MIGRATION_DATABASE_URL=postgresql://…:5432/postgres uv run paxafe migrate`
-3. Create keys: `uv run paxafe apikey-create "Tive webhook"` (Tive only by default) and `uv run paxafe apikey-create "Mock sender" --providers Tive,Elpro`.
+3. Create keys: `uv run paxafe apikey-create "Tive webhook"` (Tive only by default) and `uv run paxafe apikey-create "Mock sender"`.
 4. On Vercel, set `DATABASE_URL` to the transaction pooler (port 6543); connections use `prepare_threshold=None` for it, and the pool size is `DB_POOL_MAX` (default 5).
 5. If the Tive webhook has a secret key, set `TIVE_WEBHOOK_SECRETS` to it on Vercel.
 6. Check `curl https://<api>.vercel.app/api/health`: it reports the database and the latest applied migration.
@@ -379,4 +377,3 @@ RLS is on with no policies, and a second migration revokes every grant Supabase 
 - A deployed dead-letter replay: today messages in `paxafe-ingest-dlq` wait for a manual replay.
 - Per-client rate limiting.
 - Per-provider data-quality reporting from `ingest_events.issues`: the feedback you take to a vendor.
-- For logger re-uploads, `on conflict do nothing` on the live path (the reprocess path still needs `do update`): today every repeated row is locked and re-checked. Large uploads could also return outcome counts instead of every record.

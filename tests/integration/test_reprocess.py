@@ -1,87 +1,26 @@
 import json
 
 from app.ingest import ingest_payload
-from app.providers import elpro_adapter, tive_adapter
+from app.providers import tive_adapter
 from app.reprocess import ReprocessOptions, reprocess_events
-from tests.fixtures import SAMPLES, elpro_upload, sample
+from tests.fixtures import SAMPLES, sample
 from tests.integration.conftest import count, ctx
-
-BASE_ROWS = elpro_upload()["series"]["values"]
-
-
-def series(values):
-    return {"start": "2025-02-10T08:00:00+01:00", "intervalSeconds": 900, "values": values}
-
-
-def logger(conn, upload):
-    return ingest_payload(conn, elpro_adapter, upload, ctx())
 
 
 def tive(conn, payload):
     return ingest_payload(conn, tive_adapter, payload, ctx())
 
 
-class TestLoggerUploads:
-    def test_one_sensor_reading_per_row_plus_the_upload_fix(self, conn):
-        result = logger(conn, elpro_upload())
-        assert (result.status, len(result.readings)) == ("accepted", 5)
-        assert (count(conn, "sensor_readings"), count(conn, "location_readings")) == (5, 1)
-        device = conn.execute("select device_imei, device_name from devices where provider = 'Elpro'").fetchone()
-        assert device == {"device_imei": "EP4F2A91C7", "device_name": "Pallet-7"}
-        event = conn.execute("select transform_version from ingest_events").fetchone()
-        assert event["transform_version"] == elpro_adapter.transform_version
-
-    def test_overlapping_uploads_are_deduplicated_row_by_row(self, conn):
-        logger(conn, elpro_upload())
-        second = elpro_upload(
-            uploadedAt="2025-02-10T10:00:00+01:00",
-            uploadLocation={"lat": 50.0379, "lon": 8.5622, "accuracyM": 20, "source": "gateway"},
-            series=series(BASE_ROWS + [[41.2, 44, 5], [41.1, 44, 5], [41.0, 44, 5], [40.9, 44, 5]]),
-        )
-        result = logger(conn, second)
-        assert result.status == "accepted"
-        assert [r["sensor"]["outcome"] for r in result.readings] == ["duplicate"] * 5 + ["inserted"] * 4
-        assert result.issues == []
-        assert (count(conn, "sensor_readings"), count(conn, "location_readings")) == (9, 2)
-
-    def test_a_changed_row_is_a_conflict_and_the_first_value_is_kept(self, conn):
-        logger(conn, elpro_upload(uploadLocation=None))
-        result = logger(conn, elpro_upload(uploadLocation=None, series=series([[99, 45.2, 4.9], *BASE_ROWS[1:]])))
-        assert (result.status, result.readings[0]["sensor"]["outcome"]) == ("conflict", "conflict")
-        assert [(i.code, i.reading_index) for i in result.issues] == [("READING_ALREADY_EXISTS", 0)]
-        first = conn.execute("select temperature_c from sensor_readings order by recorded_at limit 1").fetchone()
-        assert float(first["temperature_c"]) == 5
-
-    def test_each_quality_flag_lands_on_its_own_row(self, conn):
-        logger(conn, elpro_upload(uploadLocation=None, series=series([[41, 45], [41, 45, 5], [327.67, 45, 5]])))
-        rows = conn.execute("select quality_flags from sensor_readings order by recorded_at").fetchall()
-        assert [r["quality_flags"] for r in rows] == [[], ["SENSOR_SENTINEL_VALUE"]]
-
-    def test_the_same_hardware_id_from_different_providers_stays_apart(self, conn):
-        tive(conn, sample("Minimal Data Payload"))
-        logger(conn, elpro_upload(loggerSerial="866088073468442"))
-        rows = conn.execute(
-            "select provider from devices where device_imei = '866088073468442' order by provider"
-        ).fetchall()
-        assert [r["provider"] for r in rows] == ["Elpro", "Tive"]
-
-    def test_exact_replay_detection(self, conn):
-        upload = elpro_upload()
-        assert logger(conn, upload).status == "accepted"
-        assert logger(conn, upload).status == "duplicate"
-
-
 def ingest_all_samples(conn):
     for s in SAMPLES:
         tive(conn, s["payload"])
-    logger(conn, elpro_upload())
 
 
 class TestReprocessing:
     def test_a_no_op_when_nothing_changed(self, conn):
         ingest_all_samples(conn)
         summary = reprocess_events(conn, ReprocessOptions())
-        assert (summary.events, summary.status_changes, summary.orphaned_readings) == (14, {}, 0)
+        assert (summary.events, summary.status_changes, summary.orphaned_readings) == (13, {}, 0)
         assert summary.sensor["updated"] == summary.location["updated"] == summary.sensor["inserted"] == 0
 
     def test_regenerates_rows_from_an_older_transform_version(self, conn):
@@ -104,7 +43,7 @@ class TestReprocessing:
         )
         assert reprocess_events(conn, ReprocessOptions(stale_only=True)).events == 0
 
-    def test_stale_events_are_found_across_providers_whatever_the_limit(self, conn):
+    def test_stale_events_are_found_whatever_the_limit(self, conn):
         ingest_all_samples(conn)
         conn.execute("update ingest_events set transform_version = 'tive@0' where device_imei = '866088073468440'")
         assert reprocess_events(conn, ReprocessOptions(stale_only=True, limit=3)).events == 3
@@ -161,7 +100,7 @@ class TestReprocessing:
     def test_pages_through_more_events_than_one_page(self, conn, monkeypatch):
         monkeypatch.setattr("app.reprocess.PAGE_SIZE", 4)
         ingest_all_samples(conn)
-        assert reprocess_events(conn, ReprocessOptions()).events == 14
+        assert reprocess_events(conn, ReprocessOptions()).events == 13
         assert reprocess_events(conn, ReprocessOptions(limit=5)).events == 5
 
 
@@ -174,4 +113,4 @@ def test_cli_reprocess_prints_its_summary(conn, monkeypatch, capsys):
     monkeypatch.delenv("MIGRATION_DATABASE_URL", raising=False)
     main(["reprocess", "--dry-run"])
     summary = json.loads(capsys.readouterr().out)
-    assert (summary["dry_run"], summary["events"]) == (True, 14)
+    assert (summary["dry_run"], summary["events"]) == (True, 13)

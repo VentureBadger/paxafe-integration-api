@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None) -> None:
 
     create = commands.add_parser("apikey-create", help="create an API key (printed once)")
     create.add_argument("name")
-    create.add_argument("--providers", default="Tive", help="comma-separated, e.g. Tive,Elpro")
+    create.add_argument("--providers", default="Tive", help="comma-separated provider names")
     create.add_argument("--key", help="fixed key, for local development only")
     create.set_defaults(run=cmd_apikey_create)
 

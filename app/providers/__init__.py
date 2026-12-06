@@ -1,8 +1,7 @@
 from .base import ProviderAdapter
-from .elpro import elpro_adapter
 from .tive import tive_adapter
 
-ADAPTERS: tuple[ProviderAdapter, ...] = (tive_adapter, elpro_adapter)
+ADAPTERS: tuple[ProviderAdapter, ...] = (tive_adapter,)
 
 
 def adapter_for_slug(slug: str) -> ProviderAdapter | None:

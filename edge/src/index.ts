@@ -20,7 +20,7 @@ interface Outcome {
   results?: { retry?: boolean }[];
 }
 
-const PROVIDERS = new Set(["tive", "elpro"]);
+const PROVIDERS = new Set(["tive"]);
 const MAX_BODY_BYTES = 120_000;
 const MAX_MESSAGE_BYTES = 128_000;
 const MAX_RETRY_DELAY_S = 300;

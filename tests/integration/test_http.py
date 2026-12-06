@@ -1,6 +1,7 @@
 import json
 import secrets
 import uuid
+from dataclasses import replace
 from urllib.parse import quote
 
 import pytest
@@ -9,16 +10,12 @@ from fastapi.testclient import TestClient
 from app.auth import hash_api_key
 from app.db import get_pool
 from app.main import app
+from app.providers import tive_adapter
 from app.signature import tive_signature
 from tests.fixtures import SAMPLES, sample
 from tests.integration.conftest import TEST_DATABASE_URL, count
 
 KEY = "pxf_test_key_0123456789"
-LOGGER_UPLOAD = {
-    "loggerSerial": "EP12345678",
-    "channels": [{"id": 1, "measurand": "temperature", "unit": "°C"}],
-    "series": {"start": "2025-02-10T08:00:00+01:00", "intervalSeconds": 900, "values": [[5.1], [5.3]]},
-}
 
 
 @pytest.fixture
@@ -46,10 +43,6 @@ def post(api, body, headers=None, provider="tive"):
 
 def get(api, path, key=KEY):
     return api.get(path, headers={"x-api-key": key})
-
-
-def allow_elpro(conn):
-    conn.execute("update api_clients set allowed_providers = '{Tive,Elpro}'")
 
 
 class TestWebhook:
@@ -154,17 +147,28 @@ class TestProviderRouting:
 
     def test_404_for_an_unknown_provider_lists_the_known_ones(self, api):
         res = post(api, sample("GPS Location Shipment"), provider="acme")
-        assert (res.status_code, res.json()["providers"]) == (404, ["tive", "elpro"])
+        assert (res.status_code, res.json()["providers"]) == (404, ["tive"])
 
     def test_403_when_the_key_is_not_scoped_to_the_provider(self, api, conn):
-        assert post(api, LOGGER_UPLOAD, provider="elpro").status_code == 403
+        conn.execute("update api_clients set allowed_providers = '{TagnTrac}'")
+        assert post(api, sample("Minimal Data Payload")).status_code == 403
         assert count(conn, "ingest_events") == 0
 
-    def test_accepted_once_the_key_is_scoped(self, api, conn):
-        allow_elpro(conn)
-        res = post(api, LOGGER_UPLOAD, provider="elpro")
-        assert res.status_code == 200
-        assert (res.json()["provider"], res.json()["status"], len(res.json()["readings"])) == ("Elpro", "accepted", 2)
+    def test_a_new_provider_only_needs_its_adapter_registered(self, api, conn, monkeypatch):
+        def relabelled(raw, ctx):
+            result = tive_adapter.transform(raw, ctx)
+            for r in result.readings:
+                r.sensor = r.sensor and r.sensor | {"provider": "TagnTrac"}
+                r.location = r.location and r.location | {"provider": "TagnTrac"}
+            return result
+
+        acme = replace(tive_adapter, slug="acme", provider="TagnTrac", transform_version="acme@1", transform=relabelled)
+        monkeypatch.setattr("app.providers.ADAPTERS", (tive_adapter, acme))
+        conn.execute("update api_clients set allowed_providers = '{Tive,TagnTrac}'")
+        payload = sample("Minimal Data Payload")
+        statuses = [post(api, payload, provider=p).json()["status"] for p in ("tive", "acme")]
+        devices = conn.execute("select provider from devices order by provider").fetchall()
+        assert (statuses, [d["provider"] for d in devices]) == (["accepted", "accepted"], ["TagnTrac", "Tive"])
 
 
 class TestReads:
@@ -214,12 +218,11 @@ class TestReads:
         assert get(api, "/api/readings?provider=Tive").status_code == 400
 
     def test_only_data_from_providers_the_key_is_scoped_to(self, api, conn):
-        allow_elpro(conn)
-        event_id = post(api, LOGGER_UPLOAD, provider="elpro").json()["event_id"]
-        conn.execute("update api_clients set allowed_providers = '{Tive}'")
+        event_id = post(api, sample("Minimal Data Payload")).json()["event_id"]
+        conn.execute("update api_clients set allowed_providers = '{TagnTrac}'")
         assert get(api, "/api/events").json()["events"] == []
         assert get(api, f"/api/events/{event_id}").status_code == 404
-        assert get(api, "/api/readings?device_imei=EP12345678").json()["sensor"] == []
+        assert get(api, "/api/readings?device_imei=866088073468442").json()["sensor"] == []
 
     def test_pages_through_events_with_an_exact_cursor(self, api):
         for s in SAMPLES[:5]:
