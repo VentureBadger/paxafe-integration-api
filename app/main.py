@@ -18,6 +18,7 @@ from .ingest import IngestContext, IngestStatus, http_status_for, ingest_payload
 from .log import Level, error_fields, log
 from .migrate import schema_version
 from .providers import ADAPTERS, ProviderAdapter, adapter_for_slug
+from .signature import tive_secrets, valid_tive_signature
 
 MAX_BODY_BYTES = 256 * 1024
 MAX_BATCH_SIZE = 100
@@ -138,7 +139,7 @@ Adapter = Annotated[ProviderAdapter, Depends(scoped_adapter)]
 
 
 # Depends on Adapter so that 401, 404 and 403 are decided before 415 and 413.
-async def json_body(request: Request, _: Adapter) -> str:
+async def json_body(request: Request, adapter: Adapter) -> str:
     content_type = request.headers.get("content-type", "")
     if content_type and not JSON_CONTENT_TYPE.match(content_type):
         raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
@@ -153,6 +154,9 @@ async def json_body(request: Request, _: Adapter) -> str:
         body += chunk
         if len(body) > MAX_BODY_BYTES:
             raise too_large
+    secrets = tive_secrets() if adapter.provider == "Tive" else []
+    if secrets and not valid_tive_signature(request.headers.get("x-tive-signature"), bytes(body), secrets):
+        raise ApiError(401, "invalid_signature", "Missing or invalid X-Tive-Signature")
     return body.decode("utf-8", errors="replace")
 
 

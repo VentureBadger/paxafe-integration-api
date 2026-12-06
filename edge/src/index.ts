@@ -10,6 +10,7 @@ export interface Delivery {
   apiKey: string;
   requestId: string;
   receivedAt: string;
+  signature?: string;
 }
 
 interface Outcome {
@@ -39,7 +40,12 @@ type Outbound = Omit<Delivery, "receivedAt">;
 function postToApi(env: Env, d: Outbound) {
   return fetch(`${env.API_URL}/api/webhook/${d.provider}`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-api-key": d.apiKey, "x-request-id": d.requestId },
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": d.apiKey,
+      "x-request-id": d.requestId,
+      ...(d.signature && { "x-tive-signature": d.signature }),
+    },
     body: d.body,
   });
 }
@@ -58,7 +64,7 @@ function scopeFor(env: Env, hash: string): string[] | undefined {
 
 async function readCapped(req: Request): Promise<string | null> {
   if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) return null;
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
   let text = "";
   let size = 0;
   for await (const chunk of (req.body ?? []) as AsyncIterable<Uint8Array>) {
@@ -97,7 +103,8 @@ export async function capture(req: Request, env: Env): Promise<Response> {
   const body = await readCapped(req);
   if (body === null) return fail(413, "payload_too_large", `Body must be at most ${MAX_BODY_BYTES} bytes`);
 
-  const message: Delivery = { provider, body, apiKey: key, requestId, receivedAt: new Date().toISOString() };
+  const signature = req.headers.get("x-tive-signature") ?? undefined;
+  const message: Delivery = { provider, body, apiKey: key, requestId, receivedAt: new Date().toISOString(), signature };
   const bytes = new TextEncoder().encode(JSON.stringify(message)).byteLength;
   if (bytes > MAX_MESSAGE_BYTES) {
     log("info", "too large for the queue, delivering directly", { request_id: requestId, provider, bytes });

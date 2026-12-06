@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app.auth import hash_api_key
 from app.db import get_pool
 from app.main import app
+from app.signature import tive_signature
 from tests.fixtures import SAMPLES, sample
 from tests.integration.conftest import TEST_DATABASE_URL, count
 
@@ -286,3 +287,12 @@ def test_a_bad_filter_is_a_400(api, query):
 def test_a_value_too_large_to_index_is_rejected_not_retried(api):
     res = post(api, sample("Standard Temperature Shipment") | {"DeviceName": secrets.token_urlsafe(4000)})
     assert (res.status_code, res.json()["issues"][0]["code"]) == (422, "UNSTORABLE_VALUE")
+
+
+def test_tive_deliveries_must_be_signed_once_a_secret_is_set(api, monkeypatch):
+    monkeypatch.setenv("TIVE_WEBHOOK_SECRETS", "s3cret")
+    body = json.dumps(sample("Standard Temperature Shipment"))
+    t = "2026-12-06 10:00:00Z"
+    assert post(api, body).json()["error"] == "invalid_signature"
+    signed = post(api, body, {"x-tive-signature": f"t={t},v1={tive_signature('s3cret', t, body.encode())}"})
+    assert signed.status_code == 200

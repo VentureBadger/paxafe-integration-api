@@ -87,6 +87,12 @@ describe("capture", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("keeps the Tive signature and the exact body bytes for the API to verify", async () => {
+    const { send, env: e } = env();
+    await capture(post({ "x-tive-signature": "t=1,v1=abc" }, "\uFEFF{}"), e);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ body: "\uFEFF{}", signature: "t=1,v1=abc" }));
+  });
+
   it("marks a queued delivery", async () => {
     const res = await capture(post({}), env().env);
     expect(res.headers.get("x-ingest-path")).toBe("queued");
@@ -124,7 +130,7 @@ describe("capture", () => {
 });
 
 describe("deliver", () => {
-  const delivery: Delivery = { provider: "elpro", body: "{}", apiKey: KEY, requestId: "r1", receivedAt: "2026-12-05T00:00:00Z" };
+  const delivery: Delivery = { provider: "elpro", body: "{}", apiKey: KEY, requestId: "r1", receivedAt: "2026-12-05T00:00:00Z", signature: "t=1,v1=abc" };
   const message = (attempts = 1) => ({ body: delivery, attempts, ack: vi.fn(), retry: vi.fn() }) as unknown as Message<Delivery> & {
     ack: ReturnType<typeof vi.fn>;
     retry: ReturnType<typeof vi.fn>;
@@ -139,7 +145,7 @@ describe("deliver", () => {
     await deliver(m, env().env);
     const [url, init] = vi.mocked(fetch).mock.calls[0] as [string, RequestInit];
     expect(url).toBe("http://api/api/webhook/elpro");
-    expect(init.headers).toMatchObject({ "x-api-key": KEY, "x-request-id": "r1" });
+    expect(init.headers).toMatchObject({ "x-api-key": KEY, "x-request-id": "r1", "x-tive-signature": "t=1,v1=abc" });
     expect([m.ack.mock.calls.length, m.retry.mock.calls.length]).toEqual([1, 0]);
   });
 
