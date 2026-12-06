@@ -435,7 +435,7 @@ def set_timeouts(conn: Conn) -> None:
 
 def is_data_error(err: Exception) -> bool:
     code = getattr(err, "sqlstate", None) or ""
-    return code.startswith("22") or code == "23514"
+    return code.startswith(("22", "54")) or code == "23514"
 
 
 def lock_identical_deliveries(conn: Conn, provider: str, digest: str) -> None:

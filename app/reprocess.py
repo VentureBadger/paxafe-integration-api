@@ -1,4 +1,5 @@
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -96,16 +97,18 @@ def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
 
     after = None
     seen = 0
-    while opts.limit is None or seen < opts.limit:
-        size = PAGE_SIZE if opts.limit is None else min(PAGE_SIZE, opts.limit - seen)
-        page = fetch_page(conn, opts, after, size)
-        if not page:
-            break
-        for ev in page:
-            with conn.transaction():
-                replay(ev)
-                if opts.dry_run:
-                    raise psycopg.Rollback()
-        after = page[-1]
-        seen += len(page)
+    # A dry run is one outer transaction, so each replay sees what the earlier ones would have written.
+    with conn.transaction() if opts.dry_run else nullcontext():
+        while opts.limit is None or seen < opts.limit:
+            size = PAGE_SIZE if opts.limit is None else min(PAGE_SIZE, opts.limit - seen)
+            page = fetch_page(conn, opts, after, size)
+            if not page:
+                break
+            for ev in page:
+                with conn.transaction():
+                    replay(ev)
+            after = page[-1]
+            seen += len(page)
+        if opts.dry_run:
+            raise psycopg.Rollback()
     return summary

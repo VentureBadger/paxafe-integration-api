@@ -119,6 +119,7 @@ def require_client(request: Request) -> ApiClient:
 
 
 Client = Annotated[ApiClient, Depends(require_client)]
+Filter = Annotated[str | None, Query(min_length=1, max_length=200, pattern=r"^[^\x00]+$")]
 
 
 def scoped_adapter(provider: str, request: Request, client: Client) -> ProviderAdapter:
@@ -263,10 +264,10 @@ def list_events(
     client: Client,
     conn: DB,
     status: IngestStatus | None = None,
-    provider: str | None = None,
-    device_imei: str | None = None,
-    request_id: str | None = None,
-    cursor: str | None = None,
+    provider: Filter = None,
+    device_imei: Filter = None,
+    request_id: Filter = None,
+    cursor: Filter = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict:
     filters, params = where(
@@ -341,10 +342,10 @@ def list_readings(
     request: Request,
     client: Client,
     conn: DB,
-    device_imei: str | None = None,
-    device_id: str | None = None,
-    shipment_id: str | None = None,
-    provider: str | None = None,
+    device_imei: Filter = None,
+    device_id: Filter = None,
+    shipment_id: Filter = None,
+    provider: Filter = None,
     start: Annotated[str | None, Query(alias="from")] = None,
     to: str | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,

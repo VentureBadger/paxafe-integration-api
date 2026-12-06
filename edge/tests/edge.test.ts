@@ -50,6 +50,26 @@ describe("capture", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    [`${KEY_HASH} : tive | elpro`, 202],
+    [`${KEY_HASH}:`, 401],
+    [`${KEY_HASH}:tvie`, 401],
+  ])("reads the scope %s fail-closed", async (hashes, status) => {
+    const e = { INGEST: { send: vi.fn(async () => {}) }, API_URL: "http://api", EDGE_KEY_HASHES: hashes } as unknown as Env;
+    expect((await capture(post({}), e)).status).toBe(status);
+  });
+
+  it("accepts the same JSON content types as the API", async () => {
+    expect((await capture(post({ "content-type": "application/vnd.tive+json" }), env().env)).status).toBe(202);
+  });
+
+  it("delivers directly a body that escaping would push past the queue's message limit", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "accepted" })));
+    const { send, env: e } = env();
+    const res = await capture(post({}, '"'.repeat(70_000)), e);
+    expect([res.headers.get("x-ingest-path"), send.mock.calls.length]).toEqual(["direct", 0]);
+  });
+
   it("stops reading a streamed body once it passes the limit", async () => {
     const { send, env: e } = env();
     const stream = new ReadableStream({
@@ -143,6 +163,11 @@ describe("deliver", () => {
     expect(retryDelay(6, "5")).toBe(64);
   });
 
+  it("reads a Retry-After given as a date", () => {
+    noJitter();
+    expect(retryDelay(1, new Date(Date.now() + 61_000).toUTCString())).toBeGreaterThanOrEqual(60);
+  });
+
   it.each([401, 403])("keeps a %i for retry, then the DLQ: the edge and the API disagree about the key", async (status) => {
     api(status);
     const m = message();
@@ -152,6 +177,13 @@ describe("deliver", () => {
 
   it("retries a batch when any item asked to be retried", async () => {
     api(207, {}, { summary: { accepted: 1, error: 1 }, results: [{ status: "accepted" }, { status: "error", retry: true }] });
+    const m = message();
+    await deliver(m, env().env);
+    expect(m.retry).toHaveBeenCalled();
+  });
+
+  it("retries a batch whose answer cannot be read", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>oops</html>", { status: 207 })));
     const m = message();
     await deliver(m, env().env);
     expect(m.retry).toHaveBeenCalled();

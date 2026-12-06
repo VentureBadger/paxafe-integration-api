@@ -1,4 +1,5 @@
 import json
+import secrets
 import uuid
 from urllib.parse import quote
 
@@ -275,3 +276,13 @@ def test_a_read_needs_only_one_pooled_connection_at_a_time(api, monkeypatch):
     get_pool.cache_clear()
     for path in ("/api/events", "/api/readings?device_imei=1", f"/api/events/{uuid.uuid4()}"):
         assert api.get(path, headers={"x-api-key": KEY}).status_code in (200, 404)
+
+
+@pytest.mark.parametrize("query", ["request_id=%00", "device_imei=", "provider=x%00y"])
+def test_a_bad_filter_is_a_400(api, query):
+    assert get(api, f"/api/events?{query}").status_code == 400
+
+
+def test_a_value_too_large_to_index_is_rejected_not_retried(api):
+    res = post(api, sample("Standard Temperature Shipment") | {"DeviceName": secrets.token_urlsafe(4000)})
+    assert (res.status_code, res.json()["issues"][0]["code"]) == (422, "UNSTORABLE_VALUE")

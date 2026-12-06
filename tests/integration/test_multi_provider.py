@@ -150,6 +150,14 @@ class TestReprocessing:
         )
         assert count(conn, "sensor_readings") == 1
 
+    def test_dry_run_sees_earlier_replays_in_the_same_run(self, conn):
+        payload = sample("Device Name Only") | {"EntryTimeEpoch": 1739300000000}
+        tive(conn, payload)
+        tive(conn, payload)
+        tive(conn, sample("Standard Temperature Shipment"))
+        dry = reprocess_events(conn, ReprocessOptions(dry_run=True))
+        assert dry.status_changes == reprocess_events(conn, ReprocessOptions()).status_changes
+
     def test_pages_through_more_events_than_one_page(self, conn, monkeypatch):
         monkeypatch.setattr("app.reprocess.PAGE_SIZE", 4)
         ingest_all_samples(conn)

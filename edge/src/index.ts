@@ -21,6 +21,7 @@ interface Outcome {
 
 const PROVIDERS = new Set(["tive", "elpro"]);
 const MAX_BODY_BYTES = 120_000;
+const MAX_MESSAGE_BYTES = 128_000;
 const MAX_RETRY_DELAY_S = 300;
 const REQUEST_ID = /^[\w.-]{1,100}$/;
 
@@ -45,8 +46,13 @@ function postToApi(env: Env, d: Outbound) {
 
 function scopeFor(env: Env, hash: string): string[] | undefined {
   for (const entry of env.EDGE_KEY_HASHES.split(",")) {
-    const [h, providers = ""] = entry.trim().toLowerCase().split(":");
-    if (h === hash) return providers.split("|").filter(Boolean);
+    const [h, scope] = entry.split(":").map((s) => s.trim().toLowerCase());
+    if (h !== hash) continue;
+    if (scope === undefined) return [];
+    const providers = scope.split("|").map((p) => p.trim());
+    if (providers.every((p) => PROVIDERS.has(p))) return providers;
+    log("error", "invalid key scope, refusing the key", { scope });
+    return undefined;
   }
 }
 
@@ -84,19 +90,26 @@ export async function capture(req: Request, env: Env): Promise<Response> {
   if (!scope) return fail(401, "unauthorized", "Missing or invalid X-API-Key");
   if (!PROVIDERS.has(provider)) return fail(404, "unknown_provider", `Known providers: ${[...PROVIDERS].join(", ")}`);
   if (scope.length && !scope.includes(provider)) return fail(403, "forbidden", `This key may not post to ${provider}`);
-  if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) {
+  const contentType = req.headers.get("content-type");
+  if (contentType && !/^application\/(.+\+)?json\b/i.test(contentType)) {
     return fail(415, "unsupported_media_type", "Content-Type must be application/json");
   }
   const body = await readCapped(req);
   if (body === null) return fail(413, "payload_too_large", `Body must be at most ${MAX_BODY_BYTES} bytes`);
 
+  const message: Delivery = { provider, body, apiKey: key, requestId, receivedAt: new Date().toISOString() };
+  const bytes = new TextEncoder().encode(JSON.stringify(message)).byteLength;
+  if (bytes > MAX_MESSAGE_BYTES) {
+    log("info", "too large for the queue, delivering directly", { request_id: requestId, provider, bytes });
+    return deliverDirectly(env, message);
+  }
   try {
-    await env.INGEST.send({ provider, body, apiKey: key, requestId, receivedAt: new Date().toISOString() });
+    await env.INGEST.send(message);
   } catch (err) {
     log("warn", "enqueue failed, delivering directly", { request_id: requestId, provider, error: String(err) });
-    return deliverDirectly(env, { provider, body, apiKey: key, requestId });
+    return deliverDirectly(env, message);
   }
-  log("info", "queued", { request_id: requestId, provider, bytes: body.length });
+  log("info", "queued", { request_id: requestId, provider, bytes });
   return reply(202, { request_id: requestId, status: "queued", provider }, { "x-request-id": requestId, "x-ingest-path": "queued" });
 }
 
@@ -118,12 +131,12 @@ async function deliverDirectly(env: Env, d: Outbound): Promise<Response> {
 }
 
 function isRetryable(status: number, outcome: Outcome | null) {
-  if (status === 207) return outcome?.results?.some((r) => r.retry) ?? false;
+  if (status === 207) return outcome?.results?.some((r) => r.retry) ?? true;
   return status >= 500 || [401, 403, 408, 429].includes(status);
 }
 
 export function retryDelay(attempts: number, retryAfter: string | null) {
-  const hinted = Number(retryAfter) || 0;
+  const hinted = Number(retryAfter) || (Date.parse(retryAfter ?? "") - Date.now()) / 1000 || 0;
   const base = Math.min(Math.max(hinted, 2 ** attempts), MAX_RETRY_DELAY_S);
   return Math.round(base * (1 + Math.random() / 4));
 }
