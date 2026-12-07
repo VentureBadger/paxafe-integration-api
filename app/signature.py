@@ -5,7 +5,12 @@ import os
 
 
 def tive_secrets() -> list[str]:
-    return [s.strip() for s in os.environ.get("TIVE_WEBHOOK_SECRETS", "").split(",") if s.strip()]
+    secrets = []
+    for secret in os.environ.get("TIVE_WEBHOOK_SECRETS", "").split(","):
+        secret = secret.strip()
+        if secret:
+            secrets.append(secret)
+    return secrets
 
 
 def tive_signature(secret: str, timestamp: str, body: bytes) -> str:
@@ -14,10 +19,25 @@ def tive_signature(secret: str, timestamp: str, body: bytes) -> str:
 
 
 def valid_tive_signature(header: str | None, body: bytes, secrets: list[str]) -> bool:
-    parts = [p.strip().split("=", 1) for p in (header or "").split(",") if "=" in p]
-    timestamp = next((v for k, v in parts if k == "t"), None)
-    signatures = [v.encode() for k, v in parts if k == "v1" and v]
+    if not header:
+        return False
+
+    timestamp = None
+    signatures = []
+    for part in header.split(","):
+        name, has_value, value = part.strip().partition("=")
+        if not has_value:
+            continue
+        if name == "t" and timestamp is None:
+            timestamp = value
+        elif name == "v1" and value:
+            signatures.append(value.encode())
     if not timestamp or not signatures:
         return False
-    expected = [tive_signature(s, timestamp, body).encode() for s in secrets]
-    return any(hmac.compare_digest(e, sig) for e in expected for sig in signatures)
+
+    for secret in secrets:
+        expected = tive_signature(secret, timestamp, body).encode()
+        for signature in signatures:
+            if hmac.compare_digest(expected, signature):
+                return True
+    return False

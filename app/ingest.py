@@ -11,7 +11,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .db import Conn
-from .providers.base import AdapterContext, AdapterResult, NormalizedReading, ProviderAdapter
+from .providers.base import AdapterContext, AdapterResult, NormalizedReading, ProviderAdapter, ShipmentEndpoint
 from .transform.common import iso, to_datetime, to_ms
 from .transform.contract import contract_errors
 from .transform.numbers import haversine_km
@@ -60,12 +60,20 @@ class IngestResponse:
         }
         if self.duplicate_of:
             body["duplicate_of"] = self.duplicate_of
-        return body | {"readings": self.readings, "issues": [i.to_dict() for i in self.issues]}
+        body["readings"] = self.readings
+        body["issues"] = [issue.to_dict() for issue in self.issues]
+        return body
 
 
 def uuid7() -> uuid.UUID:
+    # RFC 9562 layout: 48-bit ms timestamp, version 7, 12 random bits, variant 0b10, 62 random bits.
     ms = time.time_ns() // 1_000_000
-    return uuid.UUID(int=(ms << 80) | (0x7 << 76) | (secrets.randbits(12) << 64) | (0b10 << 62) | secrets.randbits(62))
+    value = ms << 80
+    value |= 0x7 << 76
+    value |= secrets.randbits(12) << 64
+    value |= 0b10 << 62
+    value |= secrets.randbits(62)
+    return uuid.UUID(int=value)
 
 
 def now_ms() -> int:
@@ -96,13 +104,15 @@ def enforce_contract(adapter: ProviderAdapter, result: AdapterResult) -> Adapter
         if record is None:
             return None
         errors = contract_errors(kind, record)
-        if record.get("provider") != adapter.provider:
-            errors.append(f'provider is "{record.get("provider")}", expected "{adapter.provider}"')
+        provider = record.get("provider")
+        if provider != adapter.provider:
+            errors.append(f'provider is "{provider}", expected "{adapter.provider}"')
         if record.get("device_imei") != result.device.hardware_id:
             errors.append("device_imei does not match the delivery's device")
         if not errors:
             return record
-        violation(kind, index, f"{kind} record failed the PAXAFE contract: {'; '.join(errors)}")
+        reasons = "; ".join(errors)
+        violation(kind, index, f"{kind} record failed the PAXAFE contract: {reasons}")
         return None
 
     seen: set[int] = set()
@@ -112,12 +122,19 @@ def enforce_contract(adapter: ProviderAdapter, result: AdapterResult) -> Adapter
             violation("sensor", r.index, "Another reading in this delivery has the same timestamp; reading dropped")
             continue
         seen.add(r.timestamp)
-        checked = replace(r, sensor=check("sensor", r.sensor, r.index), location=check("location", r.location, r.index))
-        if checked.sensor or checked.location:
-            readings.append(checked)
+        sensor = check("sensor", r.sensor, r.index)
+        location = check("location", r.location, r.index)
+        if sensor or location:
+            readings.append(replace(r, sensor=sensor, location=location))
 
     dropped_any = len(issues) > len(result.issues)
-    status = "rejected" if not readings else "partial" if dropped_any else result.status
+    status: Literal["accepted", "partial", "rejected"]
+    if not readings:
+        status = "rejected"
+    elif dropped_any:
+        status = "partial"
+    else:
+        status = result.status
     return replace(result, readings=readings, issues=issues, status=status)
 
 
@@ -130,10 +147,11 @@ class Fix:
 
 
 def movement_issue(prev: Fix, nxt: Fix, reading_index: int) -> Issue | None:
-    slack_km = ((prev.accuracy or 0) + (nxt.accuracy or 0)) / 1000
-    distance_km = max(0.0, haversine_km(prev.latitude, prev.longitude, nxt.latitude, nxt.longitude) - slack_km)
-    hours = max(nxt.timestamp - prev.timestamp, MIN_SPEED_WINDOW_MS) / 3_600_000
-    speed_kmh = distance_km / hours
+    slack_m = (prev.accuracy or 0) + (nxt.accuracy or 0)
+    straight_line_km = haversine_km(prev.latitude, prev.longitude, nxt.latitude, nxt.longitude)
+    distance_km = max(0.0, straight_line_km - slack_m / 1000)
+    elapsed_ms = max(nxt.timestamp - prev.timestamp, MIN_SPEED_WINDOW_MS)
+    speed_kmh = distance_km / (elapsed_ms / 3_600_000)
     if speed_kmh <= MAX_PLAUSIBLE_SPEED_KMH:
         return None
     return Issue(
@@ -156,19 +174,19 @@ def movement_issues(conn: Conn, provider: str, hardware_id: str, readings: list[
         " where device_imei = %s and provider = %s and recorded_at < %s order by recorded_at desc limit 1",
         [hardware_id, provider, to_datetime(fixes[0].timestamp)],
     ).fetchone()
-    prev = (
-        Fix(last["latitude"], last["longitude"], to_ms(last["recorded_at"]), last["location_accuracy_m"])
-        if last
-        else None
-    )
+    prev = None
+    if last:
+        prev = Fix(last["latitude"], last["longitude"], to_ms(last["recorded_at"]), last["location_accuracy_m"])
+
     issues = []
     for r in fixes:
         loc = r.location
         assert loc is not None
         nxt = Fix(loc["latitude"], loc["longitude"], loc["timestamp"], loc["location_accuracy"])
-        issue = movement_issue(prev, nxt, r.index) if prev else None
-        if issue:
-            issues.append(issue)
+        if prev:
+            issue = movement_issue(prev, nxt, r.index)
+            if issue:
+                issues.append(issue)
         prev = nxt
     return issues
 
@@ -205,10 +223,12 @@ def location_row(loc: PxLocation) -> Json:
         "location_accuracy_m": loc["location_accuracy"],
         "location_accuracy_category": loc["location_accuracy_category"],
         "location_source": loc["location_source"],
-        **{
-            part: address.get(part)
-            for part in ("street", "locality", "state", "country", "postal_code", "full_address")
-        },
+        "street": address.get("street"),
+        "locality": address.get("locality"),
+        "state": address.get("state"),
+        "country": address.get("country"),
+        "postal_code": address.get("postal_code"),
+        "full_address": address.get("full_address"),
         "battery_level": loc["battery_level"],
         "cellular_dbm": loc["cellular_dbm"],
         "wifi_access_points": loc["wifi_access_points"],
@@ -268,7 +288,11 @@ def write_readings(conn: Conn, table: str, writes: list[PendingWrite], event_id:
 
 def flags_for(issues_by_reading: dict[int | None, list[Issue]], scope: str, index: int) -> list[str]:
     relevant = issues_by_reading.get(None, []) + issues_by_reading.get(index, [])
-    return list(dict.fromkeys(i.code for i in relevant if i.scope in (scope, "payload")))
+    flags: list[str] = []
+    for issue in relevant:
+        if issue.scope in (scope, "payload") and issue.code not in flags:
+            flags.append(issue.code)
+    return flags
 
 
 def upsert_device(conn: Conn, adapter: ProviderAdapter, result: AdapterResult) -> None:
@@ -290,11 +314,16 @@ def upsert_device(conn: Conn, adapter: ProviderAdapter, result: AdapterResult) -
     )
 
 
+def endpoint_columns(endpoint: ShipmentEndpoint | None) -> list[Any]:
+    if endpoint is None:
+        return [None, None, None]
+    return [endpoint.latitude, endpoint.longitude, endpoint.address]
+
+
 def upsert_shipment(conn: Conn, result: AdapterResult) -> None:
     s = result.shipment
     if not s:
         return
-    ship_from, ship_to = s.ship_from, s.ship_to
     conn.execute(
         """
         insert into shipments (shipment_id, public_shipment_id, description, carrier,
@@ -313,11 +342,14 @@ def upsert_shipment(conn: Conn, result: AdapterResult) -> None:
           last_seen_at = now()
         """,
         [
-            s.shipment_id, s.public_shipment_id, s.description, s.carrier,
-            ship_from and ship_from.latitude, ship_from and ship_from.longitude, ship_from and ship_from.address,
-            ship_to and ship_to.latitude, ship_to and ship_to.longitude, ship_to and ship_to.address,
+            s.shipment_id,
+            s.public_shipment_id,
+            s.description,
+            s.carrier,
+            *endpoint_columns(s.ship_from),
+            *endpoint_columns(s.ship_to),
         ],
-    )  # fmt: skip
+    )
 
 
 def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, event_id: str) -> Persisted:
@@ -327,7 +359,9 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
         return Persisted("rejected", [], issues)
 
     issues += movement_issues(conn, adapter.provider, hardware_id, result.readings)
-    shipment_id = result.shipment.shipment_id if result.shipment else None
+    shipment_id = None
+    if result.shipment:
+        shipment_id = result.shipment.shipment_id
     issues_by_reading: dict[int | None, list[Issue]] = defaultdict(list)
     for issue in issues:
         issues_by_reading[issue.reading_index].append(issue)
@@ -344,26 +378,27 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
             "px_payload": record,
         }
 
-    sensor_writes = [
-        PendingWrite(r.timestamp, dict(r.sensor), common(dict(r.sensor), "sensor", r.index) | sensor_row(r.sensor, r))
-        for r in result.readings
-        if r.sensor
-    ]
-    location_writes = [
-        PendingWrite(
-            r.timestamp, dict(r.location), common(dict(r.location), "location", r.index) | location_row(r.location)
-        )
-        for r in result.readings
-        if r.location
-    ]
+    sensor_writes: list[PendingWrite] = []
+    location_writes: list[PendingWrite] = []
+    for r in result.readings:
+        if r.sensor:
+            record = dict(r.sensor)
+            row = common(record, "sensor", r.index) | sensor_row(r.sensor, r)
+            sensor_writes.append(PendingWrite(r.timestamp, record, row))
+        if r.location:
+            record = dict(r.location)
+            row = common(record, "location", r.index) | location_row(r.location)
+            location_writes.append(PendingWrite(r.timestamp, record, row))
     sensor_outcomes = write_readings(conn, "sensor_readings", sensor_writes, event_id)
     location_outcomes = write_readings(conn, "location_readings", location_writes, event_id)
 
     readings: list[Json] = []
+    outcomes: list[WriteOutcome] = []
     scope: Scope
     for r in result.readings:
         sensor = sensor_outcomes.get(r.timestamp, "dropped")
         location = location_outcomes.get(r.timestamp, "dropped")
+        outcomes += [sensor, location]
         for scope, outcome in (("sensor", sensor), ("location", location)):
             if outcome == "conflict":
                 message = f"Another delivery already stored a different {scope} reading for this device and time; the first one is kept"
@@ -382,32 +417,43 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
     upsert_device(conn, adapter, result)
     upsert_shipment(conn, result)
 
-    outcomes = [o for r in readings for o in (r["sensor"]["outcome"], r["location"]["outcome"])]
     status: IngestStatus
-    if any(o in STORED for o in outcomes):
+    if any(outcome in STORED for outcome in outcomes):
         status = result.status
+    elif "conflict" in outcomes:
+        status = "conflict"
     else:
-        status = "conflict" if "conflict" in outcomes else "duplicate"
+        status = "duplicate"
     return Persisted(status, readings, issues)
 
 
 def unique_hardware_id_for_name(conn: Conn, adapter: ProviderAdapter, raw: Any) -> str | None:
-    name = adapter.device_name_to_resolve(raw) if adapter.device_name_to_resolve else None
+    if not adapter.device_name_to_resolve:
+        return None
+    name = adapter.device_name_to_resolve(raw)
     if not name:
         return None
     matches = conn.execute(
         "select device_imei from devices where provider = %s and device_name = %s limit 2", [adapter.provider, name]
     ).fetchall()
-    return matches[0]["device_imei"] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    return matches[0]["device_imei"]
 
 
 def run_adapter(conn: Conn, adapter: ProviderAdapter, raw: Any, now: int) -> AdapterResult:
     resolved = unique_hardware_id_for_name(conn, adapter, raw)
-    return enforce_contract(adapter, adapter.transform(raw, AdapterContext(now, resolved)))
+    result = adapter.transform(raw, AdapterContext(now, resolved))
+    return enforce_contract(adapter, result)
 
 
 def event_columns(adapter: ProviderAdapter, result: AdapterResult, persisted: Persisted) -> Json:
-    times = [r.timestamp for r in result.readings]
+    shipment_id = None
+    if result.shipment:
+        shipment_id = result.shipment.shipment_id
+    reading_at = None
+    if result.readings:
+        reading_at = to_datetime(max(r.timestamp for r in result.readings))
     return {
         "status": persisted.status,
         "issues": Jsonb([i.to_dict() for i in persisted.issues]),
@@ -415,8 +461,8 @@ def event_columns(adapter: ProviderAdapter, result: AdapterResult, persisted: Pe
         "device_imei": result.device.hardware_id,
         "device_name": result.device.device_id,
         "account_id": result.device.account_id,
-        "shipment_id": result.shipment.shipment_id if result.shipment else None,
-        "reading_at": to_datetime(max(times)) if times else None,
+        "shipment_id": shipment_id,
+        "reading_at": reading_at,
     }
 
 
@@ -434,7 +480,9 @@ def set_timeouts(conn: Conn) -> None:
 
 
 def is_data_error(err: Exception) -> bool:
-    code = getattr(err, "sqlstate", None) or ""
+    code = getattr(err, "sqlstate", None)
+    if not code:
+        return False
     return code.startswith(("22", "54")) or code == "23514"
 
 
@@ -468,27 +516,25 @@ def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestCo
                 [adapter.provider, digest],
             ).fetchone()
             if prior:
-                insert_event(
-                    conn, identity | {"status": "duplicate", "duplicate_of": prior["id"], "processing_ms": elapsed_ms()}
-                )
+                duplicate = {"status": "duplicate", "duplicate_of": prior["id"], "processing_ms": elapsed_ms()}
+                insert_event(conn, identity | duplicate)
                 return replace(response, status="duplicate", duplicate_of=prior["id"])
 
-            result = run_adapter(conn, adapter, raw, ctx.now if ctx.now is not None else now_ms())
+            now = ctx.now
+            if now is None:
+                now = now_ms()
+            result = run_adapter(conn, adapter, raw, now)
             persisted = persist_result(conn, adapter, result, event_id)
-            insert_event(
-                conn,
-                identity
-                | event_columns(adapter, result, persisted)
-                | {"raw_payload": Jsonb(raw), "processing_ms": elapsed_ms()},
-            )
+            columns = event_columns(adapter, result, persisted)
+            stored = {"raw_payload": Jsonb(raw), "processing_ms": elapsed_ms()}
+            insert_event(conn, identity | columns | stored)
             return replace(response, status=persisted.status, readings=persisted.readings, issues=persisted.issues)
     except psycopg.Error as err:
         if not is_data_error(err):
             raise
         issue = Issue("UNSTORABLE_VALUE", "error", "payload", "$", f"The database refused a value: {err}")
-        insert_event(
-            conn, identity | {"status": "rejected", "raw_payload": Jsonb(raw), "issues": Jsonb([issue.to_dict()])}
-        )
+        rejected = {"status": "rejected", "raw_payload": Jsonb(raw), "issues": Jsonb([issue.to_dict()])}
+        insert_event(conn, identity | rejected)
         return replace(response, issues=[issue])
 
 

@@ -42,14 +42,19 @@ app = FastAPI(
 
 class ApiError(Exception):
     def __init__(self, status: int, error: str, message: str, extra: dict | None = None, headers: dict | None = None):
-        self.status, self.error, self.message = status, error, message
-        self.extra, self.headers = extra or {}, headers or {}
+        self.status = status
+        self.error = error
+        self.message = message
+        self.extra = extra or {}
+        self.headers = headers or {}
 
 
 def problem(
     request: Request, status: int, error: str, message: str, extra: dict | None = None, headers: dict | None = None
 ):
-    body = {"request_id": request.state.request_id, "error": error, "message": message, **(extra or {})}
+    body = {"request_id": request.state.request_id, "error": error, "message": message}
+    if extra:
+        body.update(extra)
     return JSONResponse(body, status, headers=headers)
 
 
@@ -60,15 +65,29 @@ def api_error(request: Request, err: ApiError) -> JSONResponse:
 
 @app.exception_handler(RequestValidationError)
 def invalid_parameter(request: Request, err: RequestValidationError) -> JSONResponse:
-    details = "; ".join(f"{'.'.join(str(p) for p in e['loc'][1:])}: {e['msg']}" for e in err.errors())
-    return problem(request, 400, "invalid_parameter", details)
+    details = []
+    for e in err.errors():
+        field = ".".join(str(part) for part in e["loc"][1:])
+        details.append(f"{field}: {e['msg']}")
+    return problem(request, 400, "invalid_parameter", "; ".join(details))
+
+
+def log_level(status: int) -> Level:
+    if status >= 500:
+        return "error"
+    if status >= 400:
+        return "warn"
+    return "info"
 
 
 @app.middleware("http")
 async def request_scope(request: Request, call_next) -> Response:
     started = time.monotonic()
-    incoming = request.headers.get("x-request-id") or ""
-    request.state.request_id = incoming if REQUEST_ID.fullmatch(incoming) else str(uuid.uuid4())
+    incoming = request.headers.get("x-request-id", "")
+    if REQUEST_ID.fullmatch(incoming):
+        request.state.request_id = incoming
+    else:
+        request.state.request_id = str(uuid.uuid4())
     request.state.log_fields = {"client": None}
     try:
         response = await call_next(request)
@@ -85,13 +104,17 @@ async def request_scope(request: Request, call_next) -> Response:
             "Temporarily unable to process; retry later",
             headers={"retry-after": "5"},
         )
-    response.headers.update({"x-request-id": request.state.request_id, "cache-control": "no-store", **SECURITY_HEADERS})
+    response.headers["x-request-id"] = request.state.request_id
+    response.headers["cache-control"] = "no-store"
+    response.headers.update(SECURITY_HEADERS)
+
     path = request.url.path
     if path.startswith("/api/") and path != "/api/health":
-        level: Level = "error" if response.status_code >= 500 else "warn" if response.status_code >= 400 else "info"
+        route = request.scope.get("route")
+        name = route.name if route else "request"
         log(
-            level,
-            request.scope["route"].name if request.scope.get("route") else "request",
+            log_level(response.status_code),
+            name,
             request_id=request.state.request_id,
             method=request.method,
             path=path,
@@ -159,9 +182,11 @@ async def json_body(request: Request, adapter: Adapter) -> str:
         body += chunk
         if len(body) > MAX_BODY_BYTES:
             raise too_large
-    secrets = tive_secrets() if adapter.provider == "Tive" else []
-    if secrets and not valid_tive_signature(request.headers.get("x-tive-signature"), bytes(body), secrets):
-        raise ApiError(401, "invalid_signature", "Missing or invalid X-Tive-Signature")
+    if adapter.provider == "Tive":
+        secrets = tive_secrets()
+        signature = request.headers.get("x-tive-signature")
+        if secrets and not valid_tive_signature(signature, bytes(body), secrets):
+            raise ApiError(401, "invalid_signature", "Missing or invalid X-Tive-Signature")
     return body.decode("utf-8", errors="replace")
 
 
@@ -176,17 +201,19 @@ def jsonb_safe_text(text: str) -> bool:
 def jsonb_problem(value: Any, depth: int = 0) -> str | None:
     if depth > MAX_JSON_DEPTH:
         return f"JSON is nested deeper than {MAX_JSON_DEPTH} levels"
-    if isinstance(value, str):
-        return None if jsonb_safe_text(value) else "Strings may not contain U+0000 or unpaired surrogates"
+    if isinstance(value, str) and not jsonb_safe_text(value):
+        return "Strings may not contain U+0000 or unpaired surrogates"
     if isinstance(value, dict):
         for key, child in value.items():
             if not jsonb_safe_text(key):
                 return "Keys may not contain U+0000 or unpaired surrogates"
-            if found := jsonb_problem(child, depth + 1):
+            found = jsonb_problem(child, depth + 1)
+            if found:
                 return found
     if isinstance(value, list):
         for child in value:
-            if found := jsonb_problem(child, depth + 1):
+            found = jsonb_problem(child, depth + 1)
+            if found:
                 return found
     return None
 
@@ -223,21 +250,25 @@ def webhook(
     fields = request.state.log_fields
     value, error = parse_body(body)
     if error:
+        extra = {}
         try:
-            fields["event_id"] = record_unparseable_body(conn, adapter.provider, body, ctx, error)
+            event_id = record_unparseable_body(conn, adapter.provider, body, ctx, error)
+            fields["event_id"] = event_id
+            extra["event_id"] = event_id
         except Exception as err:
             log("error", "failed to record unparseable body", request_id=ctx.request_id, **error_fields(err))
-        extra = {"event_id": fields["event_id"]} if fields.get("event_id") else {}
         raise ApiError(400, "invalid_json", error, extra)
 
     if not isinstance(value, list):
         result = ingest_payload(conn, adapter, value, ctx)
-        fields |= {
-            "event_id": result.event_id,
-            "ingest_status": result.status,
-            "readings": len(result.readings),
-            "issue_codes": list(dict.fromkeys(i.code for i in result.issues)),
-        }
+        issue_codes: list[str] = []
+        for issue in result.issues:
+            if issue.code not in issue_codes:
+                issue_codes.append(issue.code)
+        fields["event_id"] = result.event_id
+        fields["ingest_status"] = result.status
+        fields["readings"] = len(result.readings)
+        fields["issue_codes"] = issue_codes
         return JSONResponse(result.to_dict(), http_status_for(result.status))
 
     if not 1 <= len(value) <= MAX_BATCH_SIZE:
@@ -249,14 +280,19 @@ def webhook(
             results.append(ingest_payload(conn, adapter, item, item_ctx).to_dict())
         except Exception as err:
             log("error", "batch item failed", request_id=item_ctx.request_id, **error_fields(err))
-            results.append(
-                {"request_id": item_ctx.request_id, "status": "error", "error": "service_unavailable", "retry": True}
-            )
+            failed = {
+                "request_id": item_ctx.request_id,
+                "status": "error",
+                "error": "service_unavailable",
+                "retry": True,
+            }
+            results.append(failed)
+
     summary = Counter(r["status"] for r in results)
-    fields |= {"batch": len(results), "summary": summary}
-    return JSONResponse(
-        {"request_id": ctx.request_id, "count": len(results), "summary": summary, "results": results}, 207
-    )
+    fields["batch"] = len(results)
+    fields["summary"] = summary
+    batch = {"request_id": ctx.request_id, "count": len(results), "summary": summary, "results": results}
+    return JSONResponse(batch, 207)
 
 
 def parse_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
@@ -279,12 +315,15 @@ def list_events(
     cursor: Filter = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict:
+    before = None
+    if cursor:
+        before = parse_cursor(cursor)
     filters, params = where(
         ("status = %s", status),
         ("device_imei = %s", device_imei),
         ("provider = %s", provider),
         ("request_id = %s", request_id),
-        ("(received_at, id) < (%s, %s)", cursor and parse_cursor(cursor)),
+        ("(received_at, id) < (%s, %s)", before),
     )
     rows = conn.execute(
         "select id::text, received_at, received_at::text || '|' || id as cursor, request_id, provider, status, device_imei,"
@@ -292,7 +331,9 @@ def list_events(
         f" where provider = any(%s) and {filters} order by received_at desc, id desc limit %s",
         [client.allowed_providers, *params, limit],
     ).fetchall()
-    next_cursor = rows[-1]["cursor"] if len(rows) == limit else None
+    next_cursor = None
+    if len(rows) == limit:
+        next_cursor = rows[-1]["cursor"]
     return {"request_id": request.state.request_id, "events": rows, "next_cursor": next_cursor}
 
 
@@ -306,33 +347,36 @@ def get_event(request: Request, client: Client, conn: DB, event_id: uuid.UUID) -
     ).fetchone()
     if not event:
         raise ApiError(404, "not_found", "No such event")
-    sensor = conn.execute(
+    sensor_rows = conn.execute(
         "select px_payload, quality_flags, probe_temperature_c, extras, transform_version from sensor_readings"
         " where event_id = %s order by recorded_at",
         [event_id],
     ).fetchall()
-    location = conn.execute(
-        "select px_payload, quality_flags, transform_version from location_readings where event_id = %s order by recorded_at",
+    location_rows = conn.execute(
+        "select px_payload, quality_flags, transform_version from location_readings"
+        " where event_id = %s order by recorded_at",
         [event_id],
     ).fetchall()
-    return {
-        "request_id": request.state.request_id,
-        "event": event,
-        "sensor": [
-            r["px_payload"]
-            | {
-                "_quality_flags": r["quality_flags"],
-                "_probe_temperature": None if r["probe_temperature_c"] is None else float(r["probe_temperature_c"]),
-                "_extras": r["extras"],
-                "_transform_version": r["transform_version"],
-            }
-            for r in sensor
-        ],
-        "location": [
-            r["px_payload"] | {"_quality_flags": r["quality_flags"], "_transform_version": r["transform_version"]}
-            for r in location
-        ],
-    }
+
+    sensor = []
+    for row in sensor_rows:
+        record = dict(row["px_payload"])
+        record["_quality_flags"] = row["quality_flags"]
+        record["_probe_temperature"] = None
+        if row["probe_temperature_c"] is not None:
+            record["_probe_temperature"] = float(row["probe_temperature_c"])
+        record["_extras"] = row["extras"]
+        record["_transform_version"] = row["transform_version"]
+        sensor.append(record)
+
+    location = []
+    for row in location_rows:
+        record = dict(row["px_payload"])
+        record["_quality_flags"] = row["quality_flags"]
+        record["_transform_version"] = row["transform_version"]
+        location.append(record)
+
+    return {"request_id": request.state.request_id, "event": event, "sensor": sensor, "location": location}
 
 
 def parse_time(value: str | None, name: str) -> datetime | None:
@@ -376,7 +420,12 @@ def list_readings(
             f" where provider = any(%s) and {filters} order by recorded_at desc limit %s",
             [client.allowed_providers, *params, limit],
         ).fetchall()
-        return [r["px_payload"] | {"_quality_flags": r["quality_flags"]} for r in rows]
+        records = []
+        for row in rows:
+            record = dict(row["px_payload"])
+            record["_quality_flags"] = row["quality_flags"]
+            records.append(record)
+        return records
 
     return {
         "request_id": request.state.request_id,

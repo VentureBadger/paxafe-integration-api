@@ -33,7 +33,10 @@ def database_url(*names: str) -> str:
 def cmd_migrate(_: argparse.Namespace) -> None:
     with connect(database_url("MIGRATION_DATABASE_URL", "DATABASE_URL")) as conn:
         applied = migrate(conn, read_migrations(), print)
-    print(f"{len(applied)} migration(s) applied" if applied else "database is up to date")
+    if applied:
+        print(f"{len(applied)} migration(s) applied")
+    else:
+        print("database is up to date")
 
 
 def cmd_apikey_create(args: argparse.Namespace) -> None:
@@ -62,21 +65,25 @@ def cmd_apikey_revoke(args: argparse.Namespace) -> None:
         matches = conn.execute(
             "select id, name from api_clients where key_prefix = %s and revoked_at is null", [args.prefix]
         ).fetchall()
-        if len(matches) != 1:
-            sys.exit(
-                f"{len(matches)} active keys share prefix {args.prefix}; revoke by id in SQL"
-                if matches
-                else f"No active key with prefix {args.prefix}"
-            )
+        if not matches:
+            sys.exit(f"No active key with prefix {args.prefix}")
+        if len(matches) > 1:
+            sys.exit(f"{len(matches)} active keys share prefix {args.prefix}; revoke by id in SQL")
         conn.execute("update api_clients set revoked_at = now() where id = %s", [matches[0]["id"]])
     print(f"revoked {args.prefix}… ({matches[0]['name']})")
+
+
+def optional_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value)
 
 
 def cmd_reprocess(args: argparse.Namespace) -> None:
     opts = ReprocessOptions(
         provider=args.provider,
-        since=datetime.fromisoformat(args.since) if args.since else None,
-        until=datetime.fromisoformat(args.until) if args.until else None,
+        since=optional_time(args.since),
+        until=optional_time(args.until),
         event_ids=args.event,
         stale_only=args.stale,
         dry_run=args.dry_run,

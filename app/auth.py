@@ -25,11 +25,13 @@ def generate_api_key() -> str:
 
 
 def extract_api_key(headers) -> str | None:
-    direct = (headers.get("x-api-key") or "").strip()
+    direct = headers.get("x-api-key", "").strip()
     if direct:
         return direct
-    match = BEARER.fullmatch(headers.get("authorization") or "")
-    return match[1] if match else None
+    match = BEARER.fullmatch(headers.get("authorization", ""))
+    if not match:
+        return None
+    return match[1]
 
 
 def authenticate(conn: Conn, headers) -> ApiClient | None:

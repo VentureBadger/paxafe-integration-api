@@ -1,7 +1,8 @@
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 import psycopg
 
@@ -35,13 +36,24 @@ class ReprocessSummary:
 
 
 def stale_condition(opts: ReprocessOptions) -> tuple[str, tuple | None]:
-    adapters = [a for a in ADAPTERS if a.provider == opts.provider] if opts.provider else ADAPTERS
-    cases = " ".join("when %s then %s" for _ in adapters)
-    versions = tuple(v for a in adapters for v in (a.provider, a.transform_version))
-    return f"transform_version is distinct from (case provider {cases} end)", versions if opts.stale_only else None
+    cases = []
+    versions = []
+    for adapter in ADAPTERS:
+        if opts.provider and adapter.provider != opts.provider:
+            continue
+        cases.append("when %s then %s")
+        versions += [adapter.provider, adapter.transform_version]
+
+    clause = f"transform_version is distinct from (case provider {' '.join(cases)} end)"
+    if not opts.stale_only:
+        return clause, None
+    return clause, tuple(versions)
 
 
 def fetch_page(conn: Conn, opts: ReprocessOptions, after: dict | None, size: int) -> list[dict]:
+    after_key = None
+    if after:
+        after_key = (after["cursor"], after["id"])
     filters, params = where(
         ("provider = %s", opts.provider),
         ("provider = any(%s)", [a.provider for a in ADAPTERS]),
@@ -49,7 +61,7 @@ def fetch_page(conn: Conn, opts: ReprocessOptions, after: dict | None, size: int
         ("received_at >= %s", opts.since),
         ("received_at < %s", opts.until),
         ("id = any(%s::uuid[])", opts.event_ids),
-        ("(received_at, id) > (%s::timestamptz, %s::uuid)", after and (after["cursor"], after["id"])),
+        ("(received_at, id) > (%s::timestamptz, %s::uuid)", after_key),
     )
     return conn.execute(
         "select id::text, provider, status, raw_payload, received_at, received_at::text as cursor"
@@ -81,7 +93,8 @@ def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
             " as orphans",
             [ev["id"], kept("sensor"), ev["id"], kept("location")],
         ).fetchone()
-        summary.orphaned_readings += orphans["orphans"] if orphans else 0
+        if orphans:
+            summary.orphaned_readings += orphans["orphans"]
 
         columns = event_columns(adapter, result, persisted)
         assignments = ", ".join(f"{c} = %s" for c in columns)
@@ -96,9 +109,14 @@ def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
     after = None
     seen = 0
     # A dry run is one outer transaction, so each replay sees what the earlier ones would have written.
-    with conn.transaction() if opts.dry_run else nullcontext():
+    outer: AbstractContextManager[Any] = nullcontext()
+    if opts.dry_run:
+        outer = conn.transaction()
+    with outer:
         while opts.limit is None or seen < opts.limit:
-            size = PAGE_SIZE if opts.limit is None else min(PAGE_SIZE, opts.limit - seen)
+            size = PAGE_SIZE
+            if opts.limit is not None:
+                size = min(PAGE_SIZE, opts.limit - seen)
             page = fetch_page(conn, opts, after, size)
             if not page:
                 break

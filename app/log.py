@@ -9,7 +9,8 @@ Level = Literal["info", "warn", "error"]
 
 def log(level: Level, msg: str, **fields: Any) -> None:
     line = {"level": level, "msg": msg, "time": datetime.now(UTC).isoformat(timespec="milliseconds"), **fields}
-    print(json.dumps(line, default=str), file=sys.stderr if level == "error" else sys.stdout, flush=True)
+    stream = sys.stderr if level == "error" else sys.stdout
+    print(json.dumps(line, default=str), file=stream, flush=True)
 
 
 def error_fields(err: BaseException) -> dict[str, Any]:

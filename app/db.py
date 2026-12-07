@@ -13,12 +13,15 @@ LOCAL_HOST = re.compile(r"@(localhost|127\.0\.0\.1|host\.docker\.internal|postgr
 
 
 def connect_kwargs(url: str) -> dict:
+    sslmode = "require"
+    if LOCAL_HOST.search(url):
+        sslmode = "disable"
     # Supabase's transaction pooler (port 6543) cannot hold prepared statements.
     return {
         "autocommit": True,
         "prepare_threshold": None,
         "row_factory": dict_row,
-        "sslmode": "disable" if LOCAL_HOST.search(url) else "require",
+        "sslmode": sslmode,
         "connect_timeout": 10,
     }
 
@@ -27,10 +30,16 @@ def where(*conditions: tuple[str, Any]) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     for clause, value in conditions:
-        if value:
-            clauses.append(clause)
-            params += value if isinstance(value, tuple) else [value]
-    return " and ".join(clauses) or "true", params
+        if not value:
+            continue
+        clauses.append(clause)
+        if isinstance(value, tuple):
+            params += value
+        else:
+            params.append(value)
+    if not clauses:
+        return "true", params
+    return " and ".join(clauses), params
 
 
 def connect(url: str) -> Conn:

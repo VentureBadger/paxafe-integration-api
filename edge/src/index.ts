@@ -38,16 +38,13 @@ function log(level: "info" | "warn" | "error", msg: string, fields: Record<strin
 type Outbound = Omit<Delivery, "receivedAt">;
 
 function postToApi(env: Env, d: Outbound) {
-  return fetch(`${env.API_URL}/api/webhook/${d.provider}`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": d.apiKey,
-      "x-request-id": d.requestId,
-      ...(d.signature && { "x-tive-signature": d.signature }),
-    },
-    body: d.body,
-  });
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-api-key": d.apiKey,
+    "x-request-id": d.requestId,
+  };
+  if (d.signature) headers["x-tive-signature"] = d.signature;
+  return fetch(`${env.API_URL}/api/webhook/${d.provider}`, { method: "POST", headers, body: d.body });
 }
 
 function scopeFor(env: Env, hash: string): string[] | undefined {
@@ -92,7 +89,8 @@ export async function capture(req: Request, env: Env): Promise<Response> {
   if (req.method !== "POST" || !provider) return fail(404, "not_found", "POST /api/webhook/{provider}");
 
   const key = req.headers.get("x-api-key") ?? "";
-  const scope = key ? scopeFor(env, await sha256Hex(key)) : undefined;
+  let scope: string[] | undefined;
+  if (key) scope = scopeFor(env, await sha256Hex(key));
   if (!scope) return fail(401, "unauthorized", "Missing or invalid X-API-Key");
   if (!PROVIDERS.has(provider)) return fail(404, "unknown_provider", `Known providers: ${[...PROVIDERS].join(", ")}`);
   if (scope.length && !scope.includes(provider)) return fail(403, "forbidden", `This key may not post to ${provider}`);
@@ -138,14 +136,34 @@ async function deliverDirectly(env: Env, d: Outbound): Promise<Response> {
 }
 
 function isRetryable(status: number, outcome: Outcome | null) {
-  if (status === 207) return outcome?.results?.some((r) => r.retry) ?? true;
+  if (status === 207) {
+    const results = outcome?.results;
+    if (!results) return true;
+    return results.some((r) => r.retry);
+  }
   return status >= 500 || [401, 403, 408, 429].includes(status);
 }
 
+function retryAfterSeconds(retryAfter: string | null) {
+  if (!retryAfter) return 0;
+  const seconds = Number(retryAfter);
+  if (seconds) return seconds;
+  const date = Date.parse(retryAfter);
+  if (Number.isNaN(date)) return 0;
+  return (date - Date.now()) / 1000;
+}
+
 export function retryDelay(attempts: number, retryAfter: string | null) {
-  const hinted = Number(retryAfter) || (Date.parse(retryAfter ?? "") - Date.now()) / 1000 || 0;
-  const base = Math.min(Math.max(hinted, 2 ** attempts), MAX_RETRY_DELAY_S);
-  return Math.round(base * (1 + Math.random() / 4));
+  const backoff = Math.max(retryAfterSeconds(retryAfter), 2 ** attempts);
+  const capped = Math.min(backoff, MAX_RETRY_DELAY_S);
+  const jitter = 1 + Math.random() / 4;
+  return Math.round(capped * jitter);
+}
+
+function outcomeLabel(outcome: Outcome | null) {
+  if (outcome?.status) return outcome.status;
+  if (outcome?.error) return outcome.error;
+  return outcome?.summary;
 }
 
 export async function deliver(message: Message<Delivery>, env: Env): Promise<void> {
@@ -160,9 +178,10 @@ export async function deliver(message: Message<Delivery>, env: Env): Promise<voi
     return;
   }
   const outcome = (await res.json().catch(() => null)) as Outcome | null;
-  const result = { ...fields, http_status: res.status, status: outcome?.status ?? outcome?.error ?? outcome?.summary };
+  const result = { ...fields, http_status: res.status, status: outcomeLabel(outcome) };
   if (isRetryable(res.status, outcome)) {
-    log(res.status === 401 || res.status === 403 ? "error" : "warn", "api failed, will retry", result);
+    const rejectedKey = res.status === 401 || res.status === 403;
+    log(rejectedKey ? "error" : "warn", "api failed, will retry", result);
     message.retry({ delaySeconds: retryDelay(message.attempts, res.headers.get("retry-after")) });
   } else {
     log(res.status >= 400 ? "warn" : "info", "delivered", result);

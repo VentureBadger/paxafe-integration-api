@@ -65,13 +65,16 @@ class IssueCollector:
             issue.reading_index = reading_index
 
 
-def obj(parent: Json | None, key: str, path: str, scope: Scope, c: IssueCollector) -> Json | None:
-    v = parent.get(key) if parent else None
-    if v is None:
+def obj(parent: Json | None, key: str, scope: Scope, c: IssueCollector, path: str | None = None) -> Json | None:
+    if not parent:
         return None
-    if isinstance(v, dict):
-        return v
-    c.warn(scope, "INVALID_TYPE", path, f"{path} should be an object; ignored", v)
+    value = parent.get(key)
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value
+    path = path or key
+    c.warn(scope, "INVALID_TYPE", path, f"{path} should be an object; ignored", value)
     return None
 
 
@@ -84,20 +87,31 @@ def to_number(value: Any, path: str, scope: Scope, c: IssueCollector) -> Number 
     return r.value
 
 
-def num(parent: Json | None, key: str, path: str, scope: Scope, c: IssueCollector) -> Number | None:
-    return to_number(parent.get(key), path, scope, c) if parent else None
+def num(parent: Json | None, key: str, scope: Scope, c: IssueCollector, path: str | None = None) -> Number | None:
+    if not parent:
+        return None
+    return to_number(parent.get(key), path or key, scope, c)
 
 
 def string(parent: Json | None, key: str) -> str | None:
-    v = parent.get(key) if parent else None
-    if not isinstance(v, str):
+    if not parent:
         return None
-    return v.strip() or None
+    value = parent.get(key)
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    return value
 
 
 def boolean(parent: Json | None, key: str) -> bool | None:
-    v = parent.get(key) if parent else None
-    return v if isinstance(v, bool) else None
+    if not parent:
+        return None
+    value = parent.get(key)
+    if not isinstance(value, bool):
+        return None
+    return value
 
 
 def is_sentinel(value: Number | None, path: str, scope: Scope, c: IssueCollector) -> bool:
@@ -129,16 +143,23 @@ def in_range(value: Number | None, rng: Range, path: str, scope: Scope, c: Issue
 
 
 def measurement(value: Number | None, rng: Range, path: str, scope: Scope, c: IssueCollector) -> Number | None:
-    return None if is_sentinel(value, path, scope, c) else in_range(value, rng, path, scope, c)
+    if is_sentinel(value, path, scope, c):
+        return None
+    return in_range(value, rng, path, scope, c)
 
 
 def temperature_c(block: Json | None, path: str, scope: Scope, c: IssueCollector) -> Number | None:
     if not block:
         return None
-    raw_c = num(block, "Celsius", f"{path}.Celsius", scope, c)
-    raw_f = num(block, "Fahrenheit", f"{path}.Fahrenheit", scope, c)
-    celsius = measurement(raw_c, TEMPERATURE_RANGE_C, f"{path}.Celsius", scope, c)
-    from_f = (raw_f - 32) * 5 / 9 if raw_f is not None and raw_f not in SENSOR_SENTINELS else None
+    celsius_path = f"{path}.Celsius"
+    fahrenheit_path = f"{path}.Fahrenheit"
+    raw_c = num(block, "Celsius", scope, c, path=celsius_path)
+    raw_f = num(block, "Fahrenheit", scope, c, path=fahrenheit_path)
+    celsius = measurement(raw_c, TEMPERATURE_RANGE_C, celsius_path, scope, c)
+
+    from_f = None
+    if raw_f is not None and raw_f not in SENSOR_SENTINELS:
+        from_f = (raw_f - 32) * 5 / 9
 
     if celsius is not None:
         if from_f is not None and abs(from_f - celsius) > UNIT_MISMATCH_TOLERANCE_C:
@@ -151,7 +172,7 @@ def temperature_c(block: Json | None, path: str, scope: Scope, c: IssueCollector
         return celsius
     if raw_c is not None or from_f is None:
         return None
-    derived = in_range(from_f, TEMPERATURE_RANGE_C, f"{path}.Fahrenheit", scope, c)
+    derived = in_range(from_f, TEMPERATURE_RANGE_C, fahrenheit_path, scope, c)
     if derived is not None:
         c.warn(scope, "TEMPERATURE_DERIVED_FROM_FAHRENHEIT", path, f"{path}.Celsius missing; converted from Fahrenheit")
     return derived
@@ -194,14 +215,24 @@ def parse_iso_with_offset(value: Any) -> int | None:
     m = ISO_WITH_OFFSET.fullmatch(value.strip())
     if not m:
         return None
-    y, mo, d, h, mi, s, frac, zulu, sign, off_h, off_m = m.groups()
+    year, month, day, hour, minute, second, fraction, zulu, sign, offset_hours, offset_minutes = m.groups()
+
+    offset = timedelta(0)
+    if not zulu:
+        offset = timedelta(hours=int(offset_hours), minutes=int(offset_minutes))
+        if sign == "-":
+            offset = -offset
+
     try:
-        offset = timedelta(0) if zulu else (1 if sign == "+" else -1) * timedelta(hours=int(off_h), minutes=int(off_m))
-        dt = datetime(int(y), int(mo), int(d), int(h), int(mi), int(s or 0), tzinfo=timezone(offset))
+        dt = datetime(
+            int(year), int(month), int(day), int(hour), int(minute), int(second or 0), tzinfo=timezone(offset)
+        )
         ms = to_ms(dt)
     except (ValueError, OverflowError):
         return None
-    return ms + int((frac or "0")[:3].ljust(3, "0"))
+
+    millis = (fraction or "")[:3].ljust(3, "0")
+    return ms + int(millis)
 
 
 def accuracy_category(meters: Number | None) -> str | None:
@@ -209,4 +240,6 @@ def accuracy_category(meters: Number | None) -> str | None:
         return None
     if meters <= 100:
         return "High"
-    return "Medium" if meters <= 1000 else "Low"
+    if meters <= 1000:
+        return "Medium"
+    return "Low"
