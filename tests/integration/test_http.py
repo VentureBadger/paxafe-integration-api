@@ -54,7 +54,7 @@ class TestWebhook:
         assert res.status_code == 200 and res.headers["x-request-id"]
         body = res.json()
         assert (body["status"], body["provider"]) == ("accepted", "Tive")
-        reading = body["readings"][0]
+        reading = body["reading"]
         assert reading["timestamp"] == 1739215646000
         assert (reading["sensor"]["outcome"], reading["sensor"]["data"]["temperature"]) == ("inserted", 10.08)
         assert reading["location"]["data"]["location_source"] == "WiFi"
@@ -63,12 +63,6 @@ class TestWebhook:
         assert (
             post(api, sample("GPS Location Shipment"), {"x-request-id": "tive-delivery-42"}).headers["x-request-id"]
             == "tive-delivery-42"
-        )
-
-    def test_accepts_a_bearer_token(self, api):
-        assert (
-            post(api, sample("GPS Location Shipment"), {"x-api-key": "", "authorization": f"Bearer {KEY}"}).status_code
-            == 200
         )
 
     @pytest.mark.parametrize("headers", [{"x-api-key": ""}, {"x-api-key": "pxf_nope"}], ids=["missing", "wrong"])
@@ -174,9 +168,10 @@ class TestProviderRouting:
     def test_a_new_provider_only_needs_its_adapter_registered(self, api, conn, monkeypatch):
         def relabelled(raw, ctx):
             result = tive_adapter.transform(raw, ctx)
-            for r in result.readings:
-                r.sensor = r.sensor and r.sensor | {"provider": "TagnTrac"}
-                r.location = r.location and r.location | {"provider": "TagnTrac"}
+            r = result.reading
+            if r is not None:
+                r.sensor = r.sensor | {"provider": "TagnTrac"}
+                r.location = r.location | {"provider": "TagnTrac"}
             return result
 
         acme = replace(tive_adapter, slug="acme", provider="TagnTrac", transform_version="acme@1", transform=relabelled)
@@ -205,10 +200,10 @@ class TestReads:
         assert (sensor["device_id"], sensor["_probe_temperature"], sensor["_transform_version"]) == (
             "A571992",
             9.94,
-            "tive@3",
+            "tive@4",
         )
         assert sensor["_extras"]["cellular_signal_strength"] == "Poor"
-        assert detail["location"][0]["address"]["locality"] == "Bronx"
+        assert detail["location"][0]["address"]["full_address"] == "114 Hunts Point Market, Bronx, NY 10474, USA"
         assert detail["event"]["raw_payload"]["DeviceName"] == "A571992"
 
     @pytest.mark.parametrize(
@@ -259,7 +254,6 @@ class TestReads:
         assert [s["timestamp"] for s in everything["sensor"]] == [1739647646000, 1739305646000, 1739302046000]
         windowed = get(api, "/api/readings?device_id=B234567&from=1739305646000&to=2025-02-12T00:00:00Z").json()
         assert len(windowed["location"]) == 1
-        assert "IMPLAUSIBLE_MOVEMENT" in windowed["location"][0]["_quality_flags"]
 
 
 def test_health_reports_the_database_and_schema_version(api):
@@ -279,7 +273,7 @@ class TestLogging:
         [line] = self.lines(capsys)
         expected = {
             "level": "info", "msg": "webhook", "request_id": "log-test-1", "method": "POST", "path": "/api/webhook/tive",
-            "status": 200, "client": "test", "provider": "Tive", "ingest_status": "accepted", "readings": 1,
+            "status": 200, "client": "test", "provider": "Tive", "ingest_status": "accepted", "stored": True,
         }  # fmt: skip
         assert {k: line[k] for k in expected} == expected
         assert isinstance(line["ms"], int)

@@ -26,11 +26,6 @@ MAX_BATCH_SIZE = 100
 MAX_JSON_DEPTH = 32
 REQUEST_ID = re.compile(r"[\w.-]{1,100}", re.ASCII)
 JSON_CONTENT_TYPE = re.compile(r"application/(.+\+)?json\b", re.IGNORECASE)
-SECURITY_HEADERS = {
-    "x-content-type-options": "nosniff",
-    "content-security-policy": "frame-ancestors 'none'",
-    "referrer-policy": "no-referrer",
-}
 
 app = FastAPI(
     title="PAXAFE Device Integration API",
@@ -106,7 +101,6 @@ async def request_scope(request: Request, call_next) -> Response:
         )
     response.headers["x-request-id"] = request.state.request_id
     response.headers["cache-control"] = "no-store"
-    response.headers.update(SECURITY_HEADERS)
 
     path = request.url.path
     if path.startswith("/api/") and path != "/api/health":
@@ -137,12 +131,7 @@ def require_client(request: Request) -> ApiClient:
     with get_pool().connection() as conn:
         client = authenticate(conn, request.headers)
     if not client:
-        raise ApiError(
-            401,
-            "unauthorized",
-            "Missing or invalid API key (send X-API-Key)",
-            headers={"www-authenticate": 'Bearer realm="paxafe"'},
-        )
+        raise ApiError(401, "unauthorized", "Missing or invalid API key (send X-API-Key)")
     request.state.log_fields["client"] = client.name
     return client
 
@@ -284,7 +273,7 @@ def webhook(
                 issue_codes.append(issue.code)
         fields["event_id"] = result.event_id
         fields["ingest_status"] = result.status
-        fields["readings"] = len(result.readings)
+        fields["stored"] = result.reading is not None
         fields["issue_codes"] = issue_codes
         return JSONResponse(result.to_dict(), http_status_for(result.status))
 
@@ -345,7 +334,7 @@ def list_events(
     )
     rows = conn.execute(
         "select id::text, received_at, received_at::text || '|' || id as cursor, request_id, provider, status, device_imei,"
-        " device_name, shipment_id, reading_at, issues, duplicate_of::text, processing_ms from ingest_events"
+        " device_name, shipment_id, reading_at, issues, processing_ms from ingest_events"
         f" where provider = any(%s) and {filters} order by received_at desc, id desc limit %s",
         [client.allowed_providers, *params, limit],
     ).fetchall()
@@ -359,7 +348,7 @@ def list_events(
 def get_event(request: Request, client: Client, conn: DB, event_id: uuid.UUID) -> dict:
     event = conn.execute(
         "select id::text, received_at, request_id, provider, status, device_imei, device_name, account_id, shipment_id,"
-        " reading_at, issues, duplicate_of::text, processing_ms, transform_version, reprocessed_at, raw_payload, raw_body"
+        " reading_at, issues, processing_ms, transform_version, reprocessed_at, raw_payload, raw_body"
         " from ingest_events where id = %s and provider = any(%s)",
         [event_id, client.allowed_providers],
     ).fetchone()

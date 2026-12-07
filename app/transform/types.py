@@ -29,13 +29,10 @@ IssueCode = Literal[
     "INVALID_COORDINATES",
     "NULL_ISLAND_COORDINATES",
     "UNKNOWN_LOCATION_METHOD",
-    "UNKNOWN_CHANNEL",
     "SHIPMENT_DEVICE_MISMATCH",
-    "IMPLAUSIBLE_MOVEMENT",
     "READING_ALREADY_EXISTS",
     "CONTRACT_VIOLATION",
     "UNSTORABLE_VALUE",
-    "INVALID_SERIES",
 ]
 
 
@@ -47,7 +44,6 @@ class Issue:
     field: str
     message: str
     value: Any = None
-    reading_index: int | None = None
 
     def to_dict(self) -> Json:
         return {k: v for k, v in asdict(self).items() if v is not None}

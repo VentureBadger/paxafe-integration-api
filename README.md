@@ -43,7 +43,7 @@ curl -X POST localhost:3100/api/webhook/tive \
 | `app/main.py` | FastAPI routes, auth and body dependencies, the access-log middleware |
 | `app/ingest.py` | The shared pipeline: replay check, contract check, set-based upserts, the event row |
 | `app/providers/` | `tive.py` (a pure transform), the adapter interface in `base.py` and the registry in `__init__.py` |
-| `app/transform/` | Shared field helpers, rounding, address parsing, the PAXAFE contract check |
+| `app/transform/` | Shared field helpers, rounding, the PAXAFE contract check |
 | `app/reprocess.py`, `app/migrate.py` | Replaying stored payloads; the migration runner |
 | `app/cli.py` | `uv run paxafe migrate \| apikey-create \| apikey-revoke \| reprocess` |
 | `api/index.py` | Vercel entry point |
@@ -52,8 +52,8 @@ curl -X POST localhost:3100/api/webhook/tive \
 ### Tests
 
 ```bash
-uv run pytest tests/unit   # 184 tests, no database needed
-uv run pytest              # 258 tests: unit + integration against the paxafe_test database
+uv run pytest tests/unit   # 167 tests, no database needed
+uv run pytest              # 240 tests: unit + integration against the paxafe_test database
 uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
 
@@ -62,7 +62,7 @@ uv run ruff check && uv run ruff format --check && uv run mypy app
 | `unit/test_samples.py` | All 13 provided samples, each with a pinned status, issue codes and the reason. The reference sample produces exactly the two PAXAFE schema examples. |
 | `unit/test_tive_edge_cases.py` | Timestamps (s/ms/µs, UTC fallback, missing offsets, impossible dates), sentinels, ranges, values the database could not store, coordinates, accuracy, IMEI, shipment |
 | `unit/test_adapter_conformance.py` | What every adapter must satisfy: contract-valid records, own provider and type, status consistent with output, never throws, deterministic |
-| `unit/test_numbers_and_address.py` | Rounding, numeric coercion, haversine, address parsing |
+| `unit/test_numbers.py` | Rounding, numeric coercion |
 | `integration/test_ingest.py` | Real Postgres: samples replayed in order, exact replays, 5 concurrent identical deliveries, registry lookups, rename ordering, rollback, database-refused values recorded as 422 |
 | `integration/test_http.py` | The FastAPI app: every status code, batches, body limits, provider scoping on writes and reads, a second adapter registered in a test, cursor pagination, one log line per request |
 | `integration/test_migrate.py` | The migration runner: racing runners, reruns, edited-migration detection, Supabase role grants revoked |
@@ -72,7 +72,7 @@ CI runs ruff, mypy and all tests against a Postgres service container, checks `r
 
 ## API
 
-Every endpoint except `/api/health` requires `X-API-Key` (or `Authorization: Bearer`; the edge Worker accepts `X-API-Key` only). When `TIVE_WEBHOOK_SECRETS` is set, Tive deliveries must also carry a valid `X-Tive-Signature` (see [Tive signatures](#tive-signatures)).
+Every endpoint except `/api/health` requires `X-API-Key`. When `TIVE_WEBHOOK_SECRETS` is set, Tive deliveries must also carry a valid `X-Tive-Signature` (see [Tive signatures](#tive-signatures)).
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -92,22 +92,19 @@ Read endpoints only return data from providers the key is scoped to. The `provid
   "event_id": "…",
   "provider": "Tive",
   "status": "partial",
-  "readings": [
-    {
-      "index": 0,
-      "timestamp": 1739215646000,
-      "sensor":   { "stored": true,  "outcome": "inserted", "data": { /* PAXAFE sensor record */ } },
-      "location": { "stored": false, "outcome": "dropped",  "data": null }
-    }
-  ],
+  "reading": {
+    "timestamp": 1739215646000,
+    "sensor":   { "stored": true,  "outcome": "inserted", "data": { /* PAXAFE sensor record */ } },
+    "location": { "stored": false, "outcome": "dropped",  "data": null }
+  },
   "issues": [
     { "code": "INVALID_COORDINATES", "severity": "error", "scope": "location", "field": "Location",
-      "message": "Coordinates (95, -73) are out of range; no location record produced", "reading_index": 0 }
+      "message": "Coordinates (95, -73) are out of range; no location record produced" }
   ]
 }
 ```
 
-A Tive delivery has one reading; a batch has one per item. Each record's `outcome` is one of:
+A Tive delivery carries one reading, so `reading` is an object, or null when the delivery is rejected. A batch returns one such result per item. Each record's `outcome` is one of:
 
 | Outcome | Meaning |
 |---|---|
@@ -147,7 +144,7 @@ The delivery's `status` is `accepted` or `partial` if anything was stored, other
 | `location_accuracy` | `Accuracy.Meters`, else `Kilometers` × 1000, else `Miles` × 1609.344 | Integer, ≤ 100 km |
 | `location_accuracy_category` | derived | ≤ 100 m High, ≤ 1000 m Medium, else Low |
 | `location_source` | `LocationMethod` | `gps`→`GPS`, `wifi`→`WiFi`, `cell`→`Cellular`; unknown values pass through with a warning |
-| `address` | `FormattedAddress` | See below |
+| `address` | `FormattedAddress` | `full_address` only; the parts stay null |
 | `battery_level` | `Battery.Percentage` | Integer, [0, 100] |
 | `cellular_dbm` | `Cellular.Dbm` | 2 dp, [−150, −20] |
 | `wifi_access_points` | `Location.WifiAccessPointUsedCount` | Integer, [0, 1000] |
@@ -158,7 +155,7 @@ Fields PAXAFE has no slot for are kept: the probe temperature in `sensor_reading
 
 **Rounding** is half away from zero: `-0.5625` becomes `-0.563`, as the PAXAFE example expects. Python's built-in `round()` would give `-0.562`.
 
-**Address:** `FormattedAddress` is read right to left: a country (if the last part has no digits), then `ST 12345` or a postal code, then the locality. Parts it can't classify stay null, and `street` is never guessed, matching the PAXAFE example. `full_address` always holds the original.
+**Address:** the original `FormattedAddress` is kept as `full_address`, and the parts (`street`, `locality`, `state`, `country`, `postal_code`) stay null. The PAXAFE example splits the address, but every part is nullable, and splitting free-text addresses from many countries is guesswork: an earlier heuristic parser got several real formats wrong. A geocoding service would be the reliable way to fill the parts.
 
 ## How each provided sample is handled
 
@@ -169,7 +166,7 @@ Replaying the 13 samples in file order, pinned by `tests/integration/test_ingest
 | Standard Temperature Shipment | `accepted` | Matches both PAXAFE examples exactly. Warns that `Shipment.DeviceId` names a different tracker. |
 | Device A571992 Reading | `conflict` | Latitude 95, so no location. Same device and time as sample 1 with a different temperature (10 vs 10.08); the first is kept. |
 | GPS Location Shipment | `accepted` | |
-| Vaccine Shipment Checkpoint | `accepted` | Probe 327.67 is a sentinel. San Francisco to Richmond, VA in one hour (~3,900 km/h) is flagged `IMPLAUSIBLE_MOVEMENT`. |
+| Vaccine Shipment Checkpoint | `accepted` | Probe 327.67 is a sentinel. |
 | Device Name Only | `conflict` | No `DeviceId`; the IMEI resolves from the registry (A571992 seen in sample 1). Same time as sample 1, different content. |
 | Biologics Replenishment | `accepted` | Epoch in seconds; converted, it matches `EntryTimeUtc`. |
 | Cellular Location Only | `accepted` | Probe −32768 is a sentinel. 500 m cell fix → Medium. |
@@ -191,10 +188,10 @@ An adapter (`app/providers/base.py`) is a pure function: one vendor delivery in,
 | Shared | Why it doesn't belong in an adapter |
 |---|---|
 | Provider-scoped keys | A leaked Tive key can't write or read another vendor's data |
-| Raw audit log, replay detection | Every vendor retries |
+| Raw audit log, duplicate detection | Every vendor retries |
 | Contract check (fastjsonschema, the provided `px-*.json` schemas unmodified) | An adapter bug can't store an off-contract record or claim another provider |
 | Device registry keyed by `(provider, hardware id)` | Each vendor's hardware ids are a separate id space |
-| First-write-wins storage, movement check, reprocessing | Same semantics for every vendor |
+| First-write-wins storage, reprocessing | Same semantics for every vendor |
 
 ### Adding a provider
 
@@ -214,7 +211,7 @@ Foreign keys on the reading tables are deferred. The event, device and shipment 
 
 The weakness is that capture depends on Postgres: if the transaction fails or the database is down, nothing is stored and the sender has to retry. Tive's own retry is thin. Its [webhook docs](https://developers.tive.com/docs/webhooks) say it retries once on a 5xx and then moves on, and they state no delay. Tive looks only at the status code, so the detailed answer body serves the mock sender and people debugging, not Tive. An outage longer than that one retry loses deliveries on this path, and they have to be backfilled from Tive's API.
 
-That is why Tive's webhook should point at the second front door, `edge/`, described next: it answers 202 in milliseconds and keeps retrying for about 2 hours. The synchronous endpoint stays for senders that want the exact answer, such as the mock sender and batch uploads.
+That is why Tive's webhook should point at the second front door, `edge/`, described next: it answers 202 in milliseconds and keeps retrying for about 2 hours. The synchronous endpoint stays for senders that want the exact answer at once, and as the fallback; the mock sender goes through the edge by default.
 
 ### Edge queue (Cloudflare Workers + Queues)
 
@@ -228,14 +225,14 @@ Tive ──► Worker /api/webhook/{provider} ──► Cloudflare Queue ──�
 ```
 
 - Capture no longer depends on the database. The Worker accepts the delivery once the queue has it, so a database outage or a slow transaction delays processing instead of losing data. Locally: with the API stopped, deliveries still get 202, and they are stored as soon as it is back.
-- The ingest code is unchanged. The consumer calls the same synchronous endpoint, which is already idempotent (payload hash, first write wins), so the queue's at-least-once redelivery is harmless.
+- The ingest code is unchanged. The consumer calls the same synchronous endpoint, which is already idempotent (first write wins), so the queue's at-least-once redelivery is harmless.
 - The Worker only lets known keys through: `EDGE_KEY_HASHES` is a comma-separated list of SHA-256 key hashes, each optionally followed by its providers (`<hash>:tive`, or `tive|<next provider>`), so an out-of-scope post gets 403 at the edge instead of a 202. A scope naming an unknown provider, or left empty after the colon, disables the key instead of opening it to every provider. Revoking a key means removing its hash here as well as `apikey-revoke`. If the API still refuses a key (401/403), the message is retried and ends in the dead-letter queue rather than being dropped.
 - The key travels inside the queue message, so the API applies the client's full scope. The cost: keys sit in queue and dead-letter messages, readable by anyone with access to the Cloudflare account. Production would enqueue a key hash and have the consumer authenticate with one service key.
-- The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender's "Through the edge queue" scenario does exactly that.
+- The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender does exactly that for every delivery (`<id>:0`, `<id>:1`, … for batch items).
 - The queue is never a single point of failure. If the Worker cannot put a delivery on the queue, it posts it straight to this API and returns the API's own answer, marked `x-ingest-path: direct` (queued deliveries are marked `queued`). Only when the queue and the API are both down does the sender get 503 + `Retry-After`, which Tive retries once. If the Worker itself is down, the runbook step is pointing the Tive webhook back at this API's URL.
 - Retries back off from 2 s doubling to 5 min, plus up to 25% random spread so a backlog does not retry in lockstep. A `Retry-After` can lengthen a wait but never shorten it below the backoff. After 30 retries (about 2 hours) a message moves to `paxafe-ingest-dlq`, which keeps it for the queue's retention period (4 days by default) until replayed.
 - At most 5 consumer invocations run at once (`max_concurrency`), each posting up to 25 messages, so draining a backlog after an outage cannot open more connections than the database can take.
-- Limits: bodies up to 120,000 bytes, counted as they stream in. A queue message holds 128 KB and escaping can grow a body past that, so such a body is delivered directly instead; `received_at` is when the API processed the delivery, the edge time is in the Worker's logs; the queue does not preserve order, so the movement check has the same out-of-order caveat as reprocessing.
+- Limits: bodies up to 120,000 bytes, counted as they stream in. A queue message holds 128 KB, and one that a large signature header pushes past that is delivered directly instead; `received_at` is when the API processed the delivery, the edge time is in the Worker's logs.
 
 Run it locally (it simulates the queue):
 
@@ -260,8 +257,7 @@ Every delivery that passes authentication and the size check is in `ingest_event
 
 ### Idempotency
 
-1. Exact replays: the payload is hashed as canonical JSON (key order doesn't matter). A transaction-scoped advisory lock on the hash makes concurrent identical deliveries queue; a test fires five at once.
-2. Same reading in a different body: the key `(device_imei, recorded_at, provider)` means the first write wins. Identical content is reported as `duplicate`, different content as `conflict` with a `READING_ALREADY_EXISTS` warning. Overwriting an observed reading would break the audit trail. The losing payload stays in `ingest_events`.
+Each reading is keyed by `(device_imei, recorded_at, provider)` and the first write wins. A replay of the same reading, in any body or key order, is reported as `duplicate`; different content for the same device and time is a `conflict` with a `READING_ALREADY_EXISTS` warning. Overwriting an observed reading would break the audit trail. Every delivery, including the losing one, stays in `ingest_events`. Concurrent identical deliveries are serialized by the unique key itself; a test fires five at once.
 
 ### Versioning and reprocessing
 
@@ -269,22 +265,19 @@ Every event and reading records the `transform_version` that produced it. After 
 
 ```bash
 uv run paxafe reprocess --dry-run                 # one transaction, rolled back at the end
-uv run paxafe reprocess --provider Tive --stale      # only rows from an older version
-uv run paxafe reprocess --since 2026-12-01 --until 2026-12-05 --limit 1000
+uv run paxafe reprocess --stale --limit 1000     # only events from an older transform version
 uv run paxafe reprocess --event <uuid> --event <uuid>
 ```
 
-Reprocessing uses the same first-write-wins upsert. It updates a row only if this event owns it, never another event's row. A previously rejected event can become accepted. Readings a new mapping no longer produces are reported, not deleted. It pages through history in batches of 100, one transaction per event. An event that fails to replay is logged and listed under `failed`, and the run continues.
+Reprocessing uses the same first-write-wins upsert. It updates a row only if this event owns it, never another event's row. A previously rejected event can become accepted. Readings a new mapping no longer produces are kept, never deleted. It pages through history in batches of 100, one transaction per event. An event that fails to replay is logged and listed under `failed`, and the run continues.
 
 A dry run is one transaction, so each replay sees what the earlier ones would have written. It holds its row locks until it ends, which blocks live ingest for those devices: run it off-peak or with `--limit`.
-
-One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is computed against the fixes that existed when a reading arrived, so out-of-order arrivals can change it. In production I'd re-check a device's neighbouring fixes when a late reading lands.
 
 ## Database
 
 | Table | Notes |
 |---|---|
-| `ingest_events` | Append-only: raw payload (or raw body), hash, status, issues, request id, client, timing |
+| `ingest_events` | Append-only: raw payload (or raw body), status, issues, request id, client, timing |
 | `sensor_readings` / `location_readings` | Primary key `(device_imei, recorded_at, provider)`. Typed `numeric` columns at contract precision, `quality_flags`, `transform_version`, and the exact validated record in `px_payload`. |
 | `devices` | Keyed by `(provider, device_imei)`; the column holds the vendor's hardware id (an IMEI for Tive). Only a newer stored reading changes its name, entity or account; a delivery that stores nothing changes nothing. |
 | `shipments` | Only a delivery with a newer reading (`last_reading_at`) updates it. Fields merge with `COALESCE`, so a sparse payload can't erase them; a ship-from or ship-to endpoint is replaced as a whole. |
@@ -295,14 +288,13 @@ Every query has an index, checked with `EXPLAIN`:
 | Query | Index |
 |---|---|
 | Key lookup | `api_clients.key_hash` (unique) |
-| Exact-replay check | partial `(provider, payload_sha256)` over accepted and partial events |
 | Device by name | `devices (provider, device_name)` |
-| Movement check, existing-reading check, readings by IMEI | reading primary key `(device_imei, recorded_at, provider)` |
+| Existing-reading check, readings by IMEI | reading primary key `(device_imei, recorded_at, provider)` |
 | Readings by device name or shipment | `(device_id, recorded_at desc)`, partial `(shipment_id, recorded_at desc)` |
 | Ingestion log, newest first | `(received_at desc, id desc)`; by status `(status, received_at desc, id desc)` over every status except `accepted`, which is most rows and reads fine from the first index; by device `(device_imei, received_at desc)`; by request id |
-| Reprocessing pages, orphan count | `(provider, received_at, id)`; readings `(event_id)` |
+| Reprocessing pages | `(provider, received_at, id)`; readings `(event_id)` |
 
-Event ids are UUIDv7, so new rows append to the end of the primary-key index instead of landing on random pages. Unindexed on purpose: `duplicate_of` and `api_client_id` (their targets are never deleted) and the readings' foreign keys to `devices` and `shipments` (never deleted either).
+Event ids are UUIDv7, so new rows append to the end of the primary-key index instead of landing on random pages. Unindexed on purpose: `api_client_id` (its target is never deleted) and the readings' foreign keys to `devices` and `shipments` (never deleted either).
 
 At scale, the reading and event tables would be range-partitioned by month with a retention policy. At 5,000 devices reporting every 10 minutes, measured row sizes (about 4.5 KB per delivery with indexes) give roughly 3 GB a day across the event and reading tables.
 
@@ -333,7 +325,7 @@ Every `/api/*` request except the health check writes exactly one JSON line (err
 
 ```json
 {"level":"info","msg":"webhook","time":"…","request_id":"…","method":"POST","path":"/api/webhook/tive","status":200,"ms":38,
- "client":"Tive webhook","provider":"Tive","event_id":"…","ingest_status":"partial","readings":1,"issue_codes":["MISSING_LOCATION"]}
+ "client":"Tive webhook","provider":"Tive","event_id":"…","ingest_status":"partial","stored":true,"issue_codes":["MISSING_LOCATION"]}
 ```
 
 - `level` follows the HTTP status: `error` for 5xx, `warn` for 4xx (including 401s, so key misuse is visible), `info` otherwise.
@@ -368,11 +360,10 @@ RLS is on with no policies, and a second migration revokes every grant Supabase 
 4. Sentinels (−32768, −32767, 32767 and their ÷10 and ÷100 forms) mean "no reading" for temperature, probe, humidity and accelerometer values. Light uses only the unscaled forms.
 5. Temperature plausibility is [−200, 100] °C, wide enough for LN2 dry shippers (about −190 °C).
 6. `ProbeTemperature` is a different sensor and never replaces `Temperature`.
-7. `street` stays null, as in the PAXAFE example; the full address is always kept.
+7. Address parts stay null; `full_address` keeps the original text (see Address above).
 8. Accuracy categories (≤ 100 m, ≤ 1000 m) are my choice; the schema gives one data point (23 m → High).
-9. Movement above 1000 km/h, after subtracting both accuracy radii and over at least 60 s, is flagged, not dropped.
-10. Batches are an addition; each item is its own transaction.
-11. Shipment IDs are treated as globally unique. With many vendors I'd key them by provider.
+9. Batches are an addition; each item is its own transaction.
+10. Shipment IDs are treated as globally unique. With many vendors I'd key them by provider.
 
 ## What I'd add next
 

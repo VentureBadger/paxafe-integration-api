@@ -1,9 +1,6 @@
-import hashlib
-import json
 import secrets
 import time
 import uuid
-from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Literal
@@ -13,13 +10,10 @@ from psycopg.types.json import Jsonb
 
 from .db import Conn
 from .providers.base import AdapterContext, AdapterResult, NormalizedReading, ProviderAdapter, ShipmentEndpoint
-from .transform.common import iso, to_datetime, to_ms
+from .transform.common import to_datetime
 from .transform.contract import contract_errors
-from .transform.numbers import haversine_km
 from .transform.types import Issue, Json, PxLocation, PxSensor, Scope
 
-MAX_PLAUSIBLE_SPEED_KMH = 1000
-MIN_SPEED_WINDOW_MS = 60_000
 TX_STATEMENT_TIMEOUT = "10s"
 TX_LOCK_TIMEOUT = "5s"
 
@@ -31,7 +25,7 @@ STORED: tuple[WriteOutcome, ...] = ("inserted", "updated", "unchanged")
 @dataclass
 class Persisted:
     status: IngestStatus
-    readings: list[Json]
+    reading: Json | None
     issues: list[Issue]
 
 
@@ -48,22 +42,18 @@ class IngestResponse:
     event_id: str
     provider: str
     status: IngestStatus
-    readings: list[Json] = field(default_factory=list)
+    reading: Json | None = None
     issues: list[Issue] = field(default_factory=list)
-    duplicate_of: str | None = None
 
     def to_dict(self) -> Json:
-        body: Json = {
+        return {
             "request_id": self.request_id,
             "event_id": self.event_id,
             "provider": self.provider,
             "status": self.status,
+            "reading": self.reading,
+            "issues": [issue.to_dict() for issue in self.issues],
         }
-        if self.duplicate_of:
-            body["duplicate_of"] = self.duplicate_of
-        body["readings"] = self.readings
-        body["issues"] = [issue.to_dict() for issue in self.issues]
-        return body
 
 
 def uuid7() -> uuid.UUID:
@@ -81,115 +71,48 @@ def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def payload_hash(raw: Any) -> str:
-    return hashlib.sha256(canonical_json(raw).encode()).hexdigest()
-
-
 def http_status_for(status: IngestStatus) -> int:
     return 422 if status == "rejected" else 200
 
 
+def contract_checked(
+    adapter: ProviderAdapter,
+    result: AdapterResult,
+    kind: Literal["sensor", "location"],
+    record: Any,
+    issues: list[Issue],
+) -> Any:
+    if record is None:
+        return None
+    errors = contract_errors(kind, record)
+    provider = record.get("provider")
+    if provider != adapter.provider:
+        errors.append(f'provider is "{provider}", expected "{adapter.provider}"')
+    if record.get("device_imei") != result.device.hardware_id:
+        errors.append("device_imei does not match the delivery's device")
+    if not errors:
+        return record
+    reasons = "; ".join(errors)
+    message = f"{kind} record failed the PAXAFE contract: {reasons}"
+    issues.append(Issue("CONTRACT_VIOLATION", "error", kind, "$", message))
+    return None
+
+
 def enforce_contract(adapter: ProviderAdapter, result: AdapterResult) -> AdapterResult:
-    if result.status == "rejected":
+    reading = result.reading
+    if result.status == "rejected" or reading is None:
         return result
     issues = list(result.issues)
+    sensor = contract_checked(adapter, result, "sensor", reading.sensor, issues)
+    location = contract_checked(adapter, result, "location", reading.location, issues)
 
-    def violation(scope: Literal["sensor", "location"], index: int, message: str) -> None:
-        issues.append(Issue("CONTRACT_VIOLATION", "error", scope, "$", message, reading_index=index))
-
-    def check(kind: Literal["sensor", "location"], record: Any, index: int) -> Any:
-        if record is None:
-            return None
-        errors = contract_errors(kind, record)
-        provider = record.get("provider")
-        if provider != adapter.provider:
-            errors.append(f'provider is "{provider}", expected "{adapter.provider}"')
-        if record.get("device_imei") != result.device.hardware_id:
-            errors.append("device_imei does not match the delivery's device")
-        if not errors:
-            return record
-        reasons = "; ".join(errors)
-        violation(kind, index, f"{kind} record failed the PAXAFE contract: {reasons}")
-        return None
-
-    seen: set[int] = set()
-    readings: list[NormalizedReading] = []
-    for r in result.readings:
-        if r.timestamp in seen:
-            violation("sensor", r.index, "Another reading in this delivery has the same timestamp; reading dropped")
-            continue
-        seen.add(r.timestamp)
-        sensor = check("sensor", r.sensor, r.index)
-        location = check("location", r.location, r.index)
-        if sensor or location:
-            readings.append(replace(r, sensor=sensor, location=location))
-
-    dropped_any = len(issues) > len(result.issues)
-    status: Literal["accepted", "partial", "rejected"]
-    if not readings:
-        status = "rejected"
-    elif dropped_any:
+    if sensor is None and location is None:
+        return replace(result, status="rejected", reading=None, issues=issues)
+    status = result.status
+    if len(issues) > len(result.issues):
         status = "partial"
-    else:
-        status = result.status
-    return replace(result, readings=readings, issues=issues, status=status)
-
-
-@dataclass(frozen=True)
-class Fix:
-    latitude: float
-    longitude: float
-    timestamp: int
-    accuracy: int | None
-
-
-def movement_issue(prev: Fix, nxt: Fix, reading_index: int) -> Issue | None:
-    slack_m = (prev.accuracy or 0) + (nxt.accuracy or 0)
-    straight_line_km = haversine_km(prev.latitude, prev.longitude, nxt.latitude, nxt.longitude)
-    distance_km = max(0.0, straight_line_km - slack_m / 1000)
-    elapsed_ms = max(nxt.timestamp - prev.timestamp, MIN_SPEED_WINDOW_MS)
-    speed_kmh = distance_km / (elapsed_ms / 3_600_000)
-    if speed_kmh <= MAX_PLAUSIBLE_SPEED_KMH:
-        return None
-    return Issue(
-        "IMPLAUSIBLE_MOVEMENT",
-        "warning",
-        "location",
-        "Location",
-        f"Moved {distance_km:.0f} km since {iso(prev.timestamp)} (~{speed_kmh:.0f} km/h); location flagged",
-        {"distance_km": round(distance_km), "speed_kmh": round(speed_kmh)},
-        reading_index,
-    )
-
-
-def movement_issues(conn: Conn, provider: str, hardware_id: str, readings: list[NormalizedReading]) -> list[Issue]:
-    fixes = sorted((r for r in readings if r.location), key=lambda r: r.timestamp)
-    if not fixes:
-        return []
-    last = conn.execute(
-        "select latitude, longitude, recorded_at, location_accuracy_m from location_readings"
-        " where device_imei = %s and provider = %s and recorded_at < %s order by recorded_at desc limit 1",
-        [hardware_id, provider, to_datetime(fixes[0].timestamp)],
-    ).fetchone()
-    prev = None
-    if last:
-        prev = Fix(last["latitude"], last["longitude"], to_ms(last["recorded_at"]), last["location_accuracy_m"])
-
-    issues = []
-    for r in fixes:
-        loc = r.location
-        assert loc is not None
-        nxt = Fix(loc["latitude"], loc["longitude"], loc["timestamp"], loc["location_accuracy"])
-        if prev:
-            issue = movement_issue(prev, nxt, r.index)
-            if issue:
-                issues.append(issue)
-        prev = nxt
-    return issues
+    checked = replace(reading, sensor=sensor, location=location)
+    return replace(result, status=status, reading=checked, issues=issues)
 
 
 KEY_COLUMNS = ("device_imei", "recorded_at", "provider")
@@ -209,7 +132,7 @@ def sensor_row(s: PxSensor, r: NormalizedReading) -> Json:
         "accel_z": accel.get("z"),
         "accel_magnitude": accel.get("magnitude"),
         "box_open": s["box_open"],
-        "extras": r.extras,
+        "extras": Jsonb(r.extras),
     }
 
 
@@ -224,11 +147,6 @@ def location_row(loc: PxLocation) -> Json:
         "location_accuracy_m": loc["location_accuracy"],
         "location_accuracy_category": loc["location_accuracy_category"],
         "location_source": loc["location_source"],
-        "street": address.get("street"),
-        "locality": address.get("locality"),
-        "state": address.get("state"),
-        "country": address.get("country"),
-        "postal_code": address.get("postal_code"),
         "full_address": address.get("full_address"),
         "battery_level": loc["battery_level"],
         "cellular_dbm": loc["cellular_dbm"],
@@ -236,61 +154,43 @@ def location_row(loc: PxLocation) -> Json:
     }
 
 
-@dataclass(frozen=True)
-class PendingWrite:
-    timestamp: int
-    record: Json
-    row: Json
-
-
-def write_readings(conn: Conn, table: str, writes: list[PendingWrite], event_id: str) -> dict[int, WriteOutcome]:
-    outcomes: dict[int, WriteOutcome] = {}
-    if not writes:
-        return outcomes
-
-    names = list(writes[0].row)
+def write_reading(conn: Conn, table: str, row: Json, record: Json, event_id: str) -> WriteOutcome:
+    names = list(row)
     mutable = [n for n in names if n not in KEY_COLUMNS and n != "event_id"]
     column_list = ", ".join(names)
+    placeholders = ", ".join(["%s"] * len(names))
     assignments = ", ".join(f"{n} = excluded.{n}" for n in mutable)
     current = ", ".join(f"{table}.{n}" for n in mutable)
     incoming = ", ".join(f"excluded.{n}" for n in mutable)
 
     # First write wins: only the event that inserted a row may update it (reprocessing). xmax = 0 marks new rows.
     written = conn.execute(
-        f"insert into {table} ({column_list})"
-        f" select {column_list} from jsonb_populate_recordset(null::{table}, %s)"
+        f"insert into {table} ({column_list}) values ({placeholders})"
         f" on conflict (device_imei, recorded_at, provider) do update set {assignments}"
         f" where {table}.event_id = excluded.event_id and ({current}) is distinct from ({incoming})"
-        " returning recorded_at, (xmax = 0) as inserted",
-        [Jsonb([w.row for w in writes])],
-    ).fetchall()
-    for row in written:
-        outcomes[to_ms(row["recorded_at"])] = "inserted" if row["inserted"] else "updated"
+        " returning (xmax = 0) as inserted",
+        list(row.values()),
+    ).fetchone()
+    if written and written["inserted"]:
+        return "inserted"
+    if written:
+        return "updated"
 
-    untouched = [w for w in writes if w.timestamp not in outcomes]
-    if untouched:
-        first = untouched[0].record
-        existing = conn.execute(
-            f"select recorded_at, event_id::text, px_payload from {table}"
-            " where device_imei = %s and provider = %s and recorded_at = any(%s)",
-            [first["device_imei"], first["provider"], [to_datetime(w.timestamp) for w in untouched]],
-        ).fetchall()
-        by_time = {to_ms(e["recorded_at"]): e for e in existing}
-        for w in untouched:
-            owner = by_time.get(w.timestamp)
-            if owner and owner["event_id"] == event_id:
-                outcomes[w.timestamp] = "unchanged"
-            elif owner and owner["px_payload"] == w.record:
-                outcomes[w.timestamp] = "duplicate"
-            else:
-                outcomes[w.timestamp] = "conflict"
-    return outcomes
+    existing = conn.execute(
+        f"select event_id::text, px_payload from {table} where device_imei = %s and provider = %s and recorded_at = %s",
+        [row["device_imei"], row["provider"], row["recorded_at"]],
+    ).fetchone()
+    assert existing is not None
+    if existing["event_id"] == event_id:
+        return "unchanged"
+    if existing["px_payload"] == record:
+        return "duplicate"
+    return "conflict"
 
 
-def flags_for(issues_by_reading: dict[int | None, list[Issue]], scope: str, index: int) -> list[str]:
-    relevant = issues_by_reading.get(None, []) + issues_by_reading.get(index, [])
+def flags_for(issues: list[Issue], scope: str) -> list[str]:
     flags: list[str] = []
-    for issue in relevant:
+    for issue in issues:
         if issue.scope in (scope, "payload") and issue.code not in flags:
             flags.append(issue.code)
     return flags
@@ -365,82 +265,62 @@ def upsert_shipment(conn: Conn, result: AdapterResult, latest: datetime) -> None
 
 def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, event_id: str) -> Persisted:
     issues = list(result.issues)
-    hardware_id = result.device.hardware_id
-    if result.status == "rejected" or not hardware_id or not result.readings:
-        return Persisted("rejected", [], issues)
+    reading = result.reading
+    if result.status == "rejected" or not result.device.hardware_id or reading is None:
+        return Persisted("rejected", None, issues)
 
-    issues += movement_issues(conn, adapter.provider, hardware_id, result.readings)
     shipment_id = None
     if result.shipment:
         shipment_id = result.shipment.shipment_id
-    issues_by_reading: dict[int | None, list[Issue]] = defaultdict(list)
-    for issue in issues:
-        issues_by_reading[issue.reading_index].append(issue)
 
-    def common(record: Json, scope: str, index: int) -> Json:
+    def common(record: Json, scope: str) -> Json:
         return {
             "device_imei": record["device_imei"],
-            "recorded_at": iso(record["timestamp"]),
+            "recorded_at": to_datetime(record["timestamp"]),
             "provider": record["provider"],
             "event_id": event_id,
             "shipment_id": shipment_id,
-            "quality_flags": flags_for(issues_by_reading, scope, index),
+            "quality_flags": flags_for(issues, scope),
             "transform_version": adapter.transform_version,
-            "px_payload": record,
+            "px_payload": Jsonb(record),
         }
 
-    sensor_writes: list[PendingWrite] = []
-    location_writes: list[PendingWrite] = []
-    for r in result.readings:
-        if r.sensor:
-            record = dict(r.sensor)
-            row = common(record, "sensor", r.index) | sensor_row(r.sensor, r)
-            sensor_writes.append(PendingWrite(r.timestamp, record, row))
-        if r.location:
-            record = dict(r.location)
-            row = common(record, "location", r.index) | location_row(r.location)
-            location_writes.append(PendingWrite(r.timestamp, record, row))
-    sensor_outcomes = write_readings(conn, "sensor_readings", sensor_writes, event_id)
-    location_outcomes = write_readings(conn, "location_readings", location_writes, event_id)
+    sensor: WriteOutcome = "dropped"
+    if reading.sensor:
+        record = dict(reading.sensor)
+        row = common(record, "sensor") | sensor_row(reading.sensor, reading)
+        sensor = write_reading(conn, "sensor_readings", row, record, event_id)
+    location: WriteOutcome = "dropped"
+    if reading.location:
+        record = dict(reading.location)
+        row = common(record, "location") | location_row(reading.location)
+        location = write_reading(conn, "location_readings", row, record, event_id)
 
-    readings: list[Json] = []
-    outcomes: list[WriteOutcome] = []
-    stored_timestamps: list[int] = []
     scope: Scope
-    for r in result.readings:
-        sensor = sensor_outcomes.get(r.timestamp, "dropped")
-        location = location_outcomes.get(r.timestamp, "dropped")
-        outcomes += [sensor, location]
-        if sensor in STORED or location in STORED:
-            stored_timestamps.append(r.timestamp)
-        for scope, outcome in (("sensor", sensor), ("location", location)):
-            if outcome == "conflict":
-                message = f"Another delivery already stored a different {scope} reading for this device and time; the first one is kept"
-                issues.append(
-                    Issue("READING_ALREADY_EXISTS", "warning", scope, "timestamp", message, reading_index=r.index)
-                )
-        readings.append(
-            {
-                "index": r.index,
-                "timestamp": r.timestamp,
-                "sensor": {"stored": sensor in STORED, "outcome": sensor, "data": r.sensor},
-                "location": {"stored": location in STORED, "outcome": location, "data": r.location},
-            }
-        )
+    for scope, outcome in (("sensor", sensor), ("location", location)):
+        if outcome == "conflict":
+            message = f"Another delivery already stored a different {scope} reading for this device and time; the first one is kept"
+            issues.append(Issue("READING_ALREADY_EXISTS", "warning", scope, "timestamp", message))
 
-    if stored_timestamps:
-        latest = to_datetime(max(stored_timestamps))
+    stored = sensor in STORED or location in STORED
+    if stored:
+        latest = to_datetime(reading.timestamp)
         upsert_device(conn, adapter, result, latest)
         upsert_shipment(conn, result, latest)
 
     status: IngestStatus
-    if any(outcome in STORED for outcome in outcomes):
+    if stored:
         status = result.status
-    elif "conflict" in outcomes:
+    elif "conflict" in (sensor, location):
         status = "conflict"
     else:
         status = "duplicate"
-    return Persisted(status, readings, issues)
+    outcome_json = {
+        "timestamp": reading.timestamp,
+        "sensor": {"stored": sensor in STORED, "outcome": sensor, "data": reading.sensor},
+        "location": {"stored": location in STORED, "outcome": location, "data": reading.location},
+    }
+    return Persisted(status, outcome_json, issues)
 
 
 def unique_hardware_id_for_name(conn: Conn, adapter: ProviderAdapter, raw: Any) -> str | None:
@@ -468,8 +348,8 @@ def event_columns(adapter: ProviderAdapter, result: AdapterResult, persisted: Pe
     if result.shipment:
         shipment_id = result.shipment.shipment_id
     reading_at = None
-    if result.readings:
-        reading_at = to_datetime(max(r.timestamp for r in result.readings))
+    if result.reading:
+        reading_at = to_datetime(result.reading.timestamp)
     return {
         "status": persisted.status,
         "issues": Jsonb([i.to_dict() for i in persisted.issues]),
@@ -502,13 +382,8 @@ def is_data_error(err: Exception) -> bool:
     return code.startswith(("22", "54")) or code == "23514"
 
 
-def lock_identical_deliveries(conn: Conn, provider: str, digest: str) -> None:
-    conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"{provider}:{digest}"])
-
-
 def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestContext) -> IngestResponse:
     started = time.monotonic()
-    digest = payload_hash(raw)
     event_id = str(uuid7())
     response = IngestResponse(ctx.request_id, event_id, adapter.provider, "rejected")
     identity = {
@@ -516,7 +391,6 @@ def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestCo
         "request_id": ctx.request_id,
         "api_client_id": ctx.api_client_id,
         "provider": adapter.provider,
-        "payload_sha256": digest,
     }
 
     def elapsed_ms() -> int:
@@ -525,17 +399,6 @@ def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestCo
     try:
         with conn.transaction():
             set_timeouts(conn)
-            lock_identical_deliveries(conn, adapter.provider, digest)
-            prior = conn.execute(
-                "select id::text from ingest_events where provider = %s and payload_sha256 = %s"
-                " and status in ('accepted', 'partial') order by received_at limit 1",
-                [adapter.provider, digest],
-            ).fetchone()
-            if prior:
-                duplicate = {"status": "duplicate", "duplicate_of": prior["id"], "processing_ms": elapsed_ms()}
-                insert_event(conn, identity | duplicate)
-                return replace(response, status="duplicate", duplicate_of=prior["id"])
-
             now = ctx.now
             if now is None:
                 now = now_ms()
@@ -544,7 +407,7 @@ def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestCo
             columns = event_columns(adapter, result, persisted)
             stored = {"raw_payload": Jsonb(raw), "processing_ms": elapsed_ms()}
             insert_event(conn, identity | columns | stored)
-            return replace(response, status=persisted.status, readings=persisted.readings, issues=persisted.issues)
+            return replace(response, status=persisted.status, reading=persisted.reading, issues=persisted.issues)
     except psycopg.Error as err:
         if not is_data_error(err):
             raise

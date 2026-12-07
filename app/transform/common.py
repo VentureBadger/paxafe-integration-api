@@ -62,10 +62,6 @@ class IssueCollector:
     def has_error(self, scope: Scope) -> bool:
         return any(i.severity == "error" and i.scope == scope for i in self.issues)
 
-    def tag_since(self, start: int, reading_index: int) -> None:
-        for issue in self.issues[start:]:
-            issue.reading_index = reading_index
-
 
 def obj(parent: Json | None, key: str, scope: Scope, c: IssueCollector, path: str | None = None) -> Json | None:
     if not parent:

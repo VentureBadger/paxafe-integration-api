@@ -38,11 +38,7 @@ def migrate(conn: Conn, migrations: list[Migration], log=lambda line: None) -> l
             conn.execute("select pg_advisory_xact_lock(%s)", [MIGRATION_LOCK])
             row = conn.execute("select checksum from schema_migrations where version = %s", [m.version]).fetchone()
             if row:
-                if row["checksum"] is None:
-                    conn.execute(
-                        "update schema_migrations set checksum = %s where version = %s", [m.checksum, m.version]
-                    )
-                elif row["checksum"] != m.checksum:
+                if row["checksum"] != m.checksum:
                     raise RuntimeError(f"{m.version} was edited after it was applied; add a new migration instead")
                 continue
             conn.execute("select set_config('lock_timeout', '5s', true)")

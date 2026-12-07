@@ -136,7 +136,7 @@ describe("capture", () => {
 });
 
 describe("deliver", () => {
-  const delivery: Delivery = { provider: "tive", body: "{}", apiKey: KEY, requestId: "r1", receivedAt: "2026-12-05T00:00:00Z", signature: "t=1,v1=abc" };
+  const delivery: Delivery = { provider: "tive", body: new TextEncoder().encode("{}"), apiKey: KEY, requestId: "r1", receivedAt: "2026-12-05T00:00:00Z", signature: "t=1,v1=abc" };
   const message = (attempts = 1) => ({ body: delivery, attempts, ack: vi.fn(), retry: vi.fn() }) as unknown as Message<Delivery> & {
     ack: ReturnType<typeof vi.fn>;
     retry: ReturnType<typeof vi.fn>;

@@ -4,7 +4,7 @@ import psycopg
 import pytest
 
 from app.db import connect
-from app.ingest import ingest_payload, payload_hash
+from app.ingest import ingest_payload
 from app.providers import tive_adapter
 from tests.fixtures import SAMPLES, sample
 from tests.integration.conftest import TEST_DATABASE_URL, count, ctx
@@ -28,7 +28,7 @@ def test_replaying_every_sample_in_file_order(conn):
         "Standard Temperature Shipment": ("accepted", ["SHIPMENT_DEVICE_MISMATCH"]),
         "Device A571992 Reading": ("conflict", ["INVALID_COORDINATES", "READING_ALREADY_EXISTS"]),
         "GPS Location Shipment": ("accepted", []),
-        "Vaccine Shipment Checkpoint": ("accepted", ["SENSOR_SENTINEL_VALUE", "IMPLAUSIBLE_MOVEMENT"]),
+        "Vaccine Shipment Checkpoint": ("accepted", ["SENSOR_SENTINEL_VALUE"]),
         "Device Name Only": ("conflict", ["DEVICE_IMEI_RESOLVED", "READING_ALREADY_EXISTS", "READING_ALREADY_EXISTS"]),
         "Biologics Replenishment Shipment": ("accepted", ["TIMESTAMP_UNIT_NORMALIZED"]),
         "Cellular Location Only": ("accepted", ["SENSOR_SENTINEL_VALUE"]),
@@ -51,10 +51,6 @@ def test_replaying_every_sample_in_file_order(conn):
 
     rejected = conn.execute("select raw_payload from ingest_events where status = 'rejected'").fetchone()
     assert rejected["raw_payload"]["DeviceName"] == "Ship33CABOL"
-    flagged = conn.execute(
-        "select px_payload from location_readings where 'IMPLAUSIBLE_MOVEMENT' = any(quality_flags)"
-    ).fetchone()
-    assert flagged["px_payload"]["address"]["locality"] == "Richmond"
     probe = conn.execute(
         "select probe_temperature_c, temperature_c from sensor_readings where device_imei = '863257063350583' order by recorded_at limit 1"
     ).fetchone()
@@ -66,13 +62,13 @@ def test_replaying_every_sample_in_file_order(conn):
 
 
 class TestIdempotency:
-    def test_exact_replay_links_to_the_original_even_with_reordered_keys(self, conn):
+    def test_an_exact_replay_is_a_duplicate_even_with_reordered_keys(self, conn):
         payload = sample("GPS Location Shipment")
-        first = ingest(conn, payload)
+        ingest(conn, payload)
         reordered = dict(reversed(payload.items()))
         replay = ingest(conn, reordered)
-        assert payload_hash(reordered) == payload_hash(payload)
-        assert (replay.status, replay.duplicate_of) == ("duplicate", first.event_id)
+        assert replay.status == "duplicate"
+        assert replay.reading["sensor"]["outcome"] == "duplicate"
         assert count(conn, "sensor_readings") == 1
 
     def test_concurrent_identical_deliveries_are_serialized(self, conn):
@@ -92,7 +88,7 @@ class TestIdempotency:
         ingest(conn, sample("Standard Temperature Shipment"))
         retry = ingest(conn, name_only)
         assert retry.status == "accepted"
-        assert retry.readings[0]["sensor"]["data"]["device_imei"] == "863257063350583"
+        assert retry.reading["sensor"]["data"]["device_imei"] == "863257063350583"
 
 
 class TestDeviceRegistry:

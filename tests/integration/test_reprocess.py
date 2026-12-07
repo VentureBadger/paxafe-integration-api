@@ -20,7 +20,7 @@ class TestReprocessing:
     def test_a_no_op_when_nothing_changed(self, conn):
         ingest_all_samples(conn)
         summary = reprocess_events(conn, ReprocessOptions())
-        assert (summary.events, summary.status_changes, summary.orphaned_readings) == (13, {}, 0)
+        assert (summary.events, summary.status_changes) == (13, {})
         assert summary.sensor["updated"] == summary.location["updated"] == summary.sensor["inserted"] == 0
 
     def test_regenerates_rows_from_an_older_transform_version(self, conn):
@@ -31,7 +31,7 @@ class TestReprocessing:
         )
         conn.execute("update ingest_events set transform_version = 'tive@0' where device_imei = '866088073468440'")
 
-        summary = reprocess_events(conn, ReprocessOptions(provider="Tive", stale_only=True))
+        summary = reprocess_events(conn, ReprocessOptions(stale_only=True))
         assert (summary.events, summary.sensor["updated"]) == (3, 3)
         rows = conn.execute(
             "select temperature_c, transform_version, px_payload from sensor_readings where device_imei = '866088073468440' order by recorded_at"
@@ -45,8 +45,8 @@ class TestReprocessing:
 
     def test_events_from_a_provider_without_an_adapter_are_left_alone(self, conn):
         conn.execute(
-            "insert into ingest_events (request_id, provider, payload_sha256, status, raw_payload, transform_version, received_at)"
-            " values ('old', 'Elpro', 'x', 'accepted', '{}', 'elpro@1', now() - interval '1 year')"
+            "insert into ingest_events (request_id, provider, status, raw_payload, transform_version, received_at)"
+            " values ('old', 'Elpro', 'accepted', '{}', 'elpro@1', now() - interval '1 year')"
         )
         tive(conn, sample("GPS Location Shipment"))
         conn.execute("update ingest_events set transform_version = 'tive@0' where provider = 'Tive'")
@@ -74,17 +74,17 @@ class TestReprocessing:
         ingest_all_samples(conn)
         query = "select event_id, px_payload from sensor_readings where device_imei = '863257063350583' order by recorded_at"
         before = conn.execute(query).fetchall()
-        reprocess_events(conn, ReprocessOptions(provider="Tive"))
+        reprocess_events(conn, ReprocessOptions())
         assert conn.execute(query).fetchall() == before
 
-    def test_reports_readings_a_new_mapping_no_longer_produces_without_deleting(self, conn):
+    def test_never_deletes_a_reading_a_new_mapping_no_longer_produces(self, conn):
         result = tive(conn, sample("GPS Location Shipment"))
         conn.execute(
             "update ingest_events set raw_payload = jsonb_set(raw_payload, '{Location,Latitude}', '95') where id = %s",
             [result.event_id],
         )
         summary = reprocess_events(conn, ReprocessOptions(event_ids=[result.event_id]))
-        assert (summary.orphaned_readings, summary.status_changes) == (1, {"accepted->partial": 1})
+        assert summary.status_changes == {"accepted->partial": 1}
         assert count(conn, "location_readings") == 1
 
     def test_dry_run_reports_the_same_summary_but_changes_nothing(self, conn):

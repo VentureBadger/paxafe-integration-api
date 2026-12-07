@@ -31,11 +31,15 @@ def run(**overrides):
 
 
 def sensor(result):
-    return result.readings[0].sensor if result.readings else None
+    if result.reading is None:
+        return None
+    return result.reading.sensor
 
 
 def location(result):
-    return result.readings[0].location if result.readings else None
+    if result.reading is None:
+        return None
+    return result.reading.location
 
 
 def codes(result):

@@ -2,7 +2,6 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 
 from .auth import generate_api_key, hash_api_key
@@ -73,17 +72,8 @@ def cmd_apikey_revoke(args: argparse.Namespace) -> None:
     print(f"revoked {args.prefix}… ({matches[0]['name']})")
 
 
-def optional_time(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    return datetime.fromisoformat(value)
-
-
 def cmd_reprocess(args: argparse.Namespace) -> None:
     opts = ReprocessOptions(
-        provider=args.provider,
-        since=optional_time(args.since),
-        until=optional_time(args.until),
         event_ids=args.event,
         stale_only=args.stale,
         dry_run=args.dry_run,
@@ -112,9 +102,6 @@ def main(argv: list[str] | None = None) -> None:
     revoke.set_defaults(run=cmd_apikey_revoke)
 
     reprocess = commands.add_parser("reprocess", help="replay stored payloads through the current adapters")
-    reprocess.add_argument("--provider")
-    reprocess.add_argument("--since")
-    reprocess.add_argument("--until")
     reprocess.add_argument("--event", action="append")
     reprocess.add_argument("--stale", action="store_true")
     reprocess.add_argument("--dry-run", action="store_true")

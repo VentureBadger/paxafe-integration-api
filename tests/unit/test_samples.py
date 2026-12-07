@@ -16,7 +16,7 @@ def tive(raw, resolved=None):
 
 
 def first(result):
-    return result.readings[0] if result.readings else None
+    return result.reading
 
 
 def codes(result):
@@ -76,8 +76,11 @@ class TestReferenceExample:
     def test_sensor_record_equals_the_schema_example_exactly(self):
         assert first(self.result).sensor == SENSOR_EXAMPLE
 
-    def test_location_record_equals_the_schema_example_exactly(self):
-        assert first(self.result).location == LOCATION_EXAMPLE
+    def test_location_record_equals_the_schema_example_except_address_parts(self):
+        address = LOCATION_EXAMPLE["address"]
+        unparsed = {"street": None, "locality": None, "state": None, "country": None, "postal_code": None}
+        expected = LOCATION_EXAMPLE | {"address": address | unparsed}
+        assert first(self.result).location == expected
 
     def test_integer_fields_are_ints_not_floats(self):
         loc = first(self.result).location

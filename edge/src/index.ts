@@ -6,7 +6,7 @@ export interface Env {
 
 export interface Delivery {
   provider: string;
-  body: Uint8Array | string;
+  body: Uint8Array;
   apiKey: string;
   requestId: string;
   receivedAt: string;

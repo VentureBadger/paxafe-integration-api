@@ -1,7 +1,6 @@
 import re
 from typing import Any, Literal
 
-from app.transform.address import parse_formatted_address
 from app.transform.common import (
     ACCURACY_RANGE_M,
     BATTERY_RANGE,
@@ -25,7 +24,7 @@ from app.transform.common import (
     valid_coordinates,
 )
 from app.transform.numbers import coerce_number, fmt, is_safe_integer, round_int, round_or_none
-from app.transform.types import Json, PxAccelerometer, PxLocation, PxSensor
+from app.transform.types import Json, PxAccelerometer, PxAddress, PxLocation, PxSensor
 
 from .base import (
     NO_DEVICE,
@@ -319,13 +318,20 @@ def location_of(raw: Json, device_id: str, imei: str, ts: int, c: IssueCollector
         location_accuracy=accuracy,
         location_accuracy_category=accuracy_category(accuracy),
         location_source=source,
-        address=parse_formatted_address(string(loc, "FormattedAddress")),
+        address=address_of(loc),
         battery_level=round_int(battery),
         cellular_dbm=round_or_none(dbm, 2),
         cellular_network_type=None,
         cellular_operator=None,
         wifi_access_points=round_int(wifi),
     )
+
+
+def address_of(loc: Json) -> PxAddress | None:
+    full_address = string(loc, "FormattedAddress")
+    if full_address is None:
+        return None
+    return PxAddress(street=None, locality=None, state=None, country=None, postal_code=None, full_address=full_address)
 
 
 def dict_or_none(value: Any) -> Json | None:
@@ -357,7 +363,7 @@ def transform_tive(raw: Any, ctx: AdapterContext) -> AdapterResult:
     c = IssueCollector()
 
     def rejected(device: DeviceIdentity = NO_DEVICE) -> AdapterResult:
-        return AdapterResult("rejected", device, None, [], c.issues)
+        return AdapterResult("rejected", device, None, None, c.issues)
 
     if not isinstance(raw, dict):
         c.error("payload", "INVALID_PAYLOAD", "$", "Payload must be a JSON object")
@@ -390,17 +396,17 @@ def transform_tive(raw: Any, ctx: AdapterContext) -> AdapterResult:
     probe = temperature_c(probe_block, "ProbeTemperature", "sensor", c)
     probe = round_or_none(probe, 2)
 
-    reading = NormalizedReading(0, ts, sensor, location, probe, extras_of(raw))
+    reading = NormalizedReading(ts, sensor, location, probe, extras_of(raw))
     shipment = shipment_of(raw, imei, c)
     status: Literal["accepted", "partial"] = "accepted" if location else "partial"
-    return AdapterResult(status, device, shipment, [reading], c.issues)
+    return AdapterResult(status, device, shipment, reading, c.issues)
 
 
 tive_adapter = ProviderAdapter(
     slug="tive",
     provider=PROVIDER,
     device_type=DEVICE_TYPE,
-    transform_version="tive@3",
+    transform_version="tive@4",
     transform=transform_tive,
     device_name_to_resolve=device_name_needing_imei_lookup,
 )

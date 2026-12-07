@@ -41,7 +41,6 @@ class ShipmentInfo:
 
 @dataclass
 class NormalizedReading:
-    index: int
     timestamp: int
     sensor: PxSensor | None
     location: PxLocation | None
@@ -54,7 +53,7 @@ class AdapterResult:
     status: Literal["accepted", "partial", "rejected"]
     device: DeviceIdentity
     shipment: ShipmentInfo | None
-    readings: list[NormalizedReading]
+    reading: NormalizedReading | None
     issues: list[Issue]
 
 

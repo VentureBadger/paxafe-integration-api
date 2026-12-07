@@ -40,20 +40,22 @@ def test_only_contract_valid_records_stamped_with_its_own_provider(adapter):
     for raw in FIXTURES[adapter.slug]:
         result = adapter.transform(raw, CTX)
         assert [i for i in enforce_contract(adapter, result).issues if i.code == "CONTRACT_VIOLATION"] == []
-        for r in result.readings:
-            assert r.sensor or r.location
-            for kind, record in (("sensor", r.sensor), ("location", r.location)):
-                if record:
-                    assert contract_errors(kind, record) == []
-                    assert (record["provider"], record["type"]) == (adapter.provider, adapter.device_type)
-                    assert (record["timestamp"], record["device_imei"]) == (r.timestamp, result.device.hardware_id)
+        r = result.reading
+        if r is None:
+            continue
+        assert r.sensor or r.location
+        for kind, record in (("sensor", r.sensor), ("location", r.location)):
+            if record:
+                assert contract_errors(kind, record) == []
+                assert (record["provider"], record["type"]) == (adapter.provider, adapter.device_type)
+                assert (record["timestamp"], record["device_imei"]) == (r.timestamp, result.device.hardware_id)
 
 
 @adapters
-def test_rejected_exactly_when_there_are_no_readings(adapter):
+def test_rejected_exactly_when_there_is_no_reading(adapter):
     for raw in FIXTURES[adapter.slug] + JUNK:
         result = adapter.transform(raw, CTX)
-        assert (result.status == "rejected") == (not result.readings)
+        assert (result.status == "rejected") == (result.reading is None)
         if result.status == "rejected":
             assert any(i.severity == "error" for i in result.issues)
 
@@ -66,16 +68,16 @@ def test_deterministic(adapter):
 
 def test_enforce_contract_drops_a_record_claiming_another_provider():
     result = tive_adapter.transform(SAMPLES[0]["payload"], CTX)
-    result.readings[0].sensor = result.readings[0].sensor | {"provider": "TagnTrac"}
+    result.reading.sensor = result.reading.sensor | {"provider": "TagnTrac"}
     checked = enforce_contract(tive_adapter, result)
-    assert (checked.status, checked.readings[0].sensor) == ("partial", None)
+    assert (checked.status, checked.reading.sensor) == ("partial", None)
     assert (checked.issues[-1].code, checked.issues[-1].scope) == ("CONTRACT_VIOLATION", "sensor")
 
 
 def test_enforce_contract_rejects_when_every_record_fails():
     result = tive_adapter.transform(SAMPLES[2]["payload"], CTX)
-    reading = result.readings[0]
-    result.readings[0] = replace(
+    reading = result.reading
+    result.reading = replace(
         reading, sensor=reading.sensor | {"timestamp": -1}, location=reading.location | {"latitude": 999}
     )
     assert enforce_contract(tive_adapter, result).status == "rejected"
