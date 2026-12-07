@@ -8,6 +8,7 @@ import psycopg
 
 from .db import Conn, where
 from .ingest import event_columns, persist_result, run_adapter, set_timeouts
+from .log import error_fields, log
 from .providers import ADAPTERS
 from .transform.common import iso, to_ms
 
@@ -33,6 +34,7 @@ class ReprocessSummary:
     sensor: Counter = field(default_factory=Counter)
     location: Counter = field(default_factory=Counter)
     orphaned_readings: int = 0
+    failed: list[str] = field(default_factory=list)
 
 
 def stale_condition(opts: ReprocessOptions) -> tuple[str, tuple | None]:
@@ -121,8 +123,12 @@ def reprocess_events(conn: Conn, opts: ReprocessOptions) -> ReprocessSummary:
             if not page:
                 break
             for ev in page:
-                with conn.transaction():
-                    replay(ev)
+                try:
+                    with conn.transaction():
+                        replay(ev)
+                except psycopg.Error as err:
+                    log("error", "reprocess failed for an event", event_id=str(ev["id"]), **error_fields(err))
+                    summary.failed.append(str(ev["id"]))
             after = page[-1]
             seen += len(page)
         if opts.dry_run:

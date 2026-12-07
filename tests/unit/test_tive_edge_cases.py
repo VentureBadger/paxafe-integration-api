@@ -1,3 +1,4 @@
+import math
 from datetime import UTC, datetime
 
 import pytest
@@ -311,7 +312,6 @@ class TestValuesPythonCannotRepresent:
         "override",
         [
             {"EntryTimeEpoch": 10**18},
-            {"EntryTimeEpoch": 10**18, "EntryTimeUtc": "2025-02-10T19:27:26Z"},
             {"EntryTimeEpoch": MISSING, "EntryTimeUtc": "0001-01-01T00:00:00+01:00"},
             {"EntryTimeEpoch": MISSING, "EntryTimeUtc": "9999-12-31T23:59:00-01:00"},
             {"DeviceId": 10**400},
@@ -323,3 +323,51 @@ class TestValuesPythonCannotRepresent:
     @pytest.mark.parametrize("value", [-327.67, -3276.7])
     def test_scaled_minus_32767_is_a_sentinel(self, value):
         assert codes(run(Temperature={"Celsius": value})) == ["SENSOR_SENTINEL_VALUE"]
+
+
+class TestLenientInputs:
+    @pytest.mark.parametrize(
+        ("override", "field"),
+        [
+            ({"Temperature": {"Fahrenheit": 1e308}}, "Temperature.Fahrenheit"),
+            (
+                {"Location": {"Latitude": 1, "Longitude": 1, "Accuracy": {"Kilometers": 1e306}}},
+                "Location.Accuracy.Kilometers",
+            ),
+        ],
+    )
+    def test_a_huge_value_is_nulled_with_a_storable_warning(self, override, field):
+        result = run(**override)
+        issue = next(i for i in result.issues if i.code == "VALUE_OUT_OF_RANGE")
+        assert issue.field == field
+        assert math.isfinite(issue.value)
+        assert result.status == "accepted"
+
+    @pytest.mark.parametrize("epoch", [0, -1, 1739215646.5, 10**18])
+    def test_an_unusable_epoch_falls_back_to_entry_time_utc(self, epoch):
+        result = run(EntryTimeEpoch=epoch, EntryTimeUtc="2025-02-10T19:27:26Z")
+        assert result.status == "accepted"
+        assert sensor(result)["timestamp"] == 1739215646000
+        assert "TIMESTAMP_FROM_UTC_STRING" in codes(result)
+
+    @pytest.mark.parametrize(("lux", "stored"), [(3276.7, 3276.7), (327.67, 327.7)])
+    def test_a_bright_reading_is_not_a_sentinel(self, lux, stored):
+        assert sensor(run(Light={"Lux": lux}))["light_level"] == stored
+
+    def test_a_blank_device_id_counts_as_missing(self):
+        result = run(DeviceId="   ")
+        assert codes(result) == ["MISSING_DEVICE_IMEI"]
+        assert run(DeviceId="   ").status == tive(base(DeviceId=MISSING)).status
+        assert tive(base(DeviceId="   "), resolved="863257063350583").status == "accepted"
+
+    def test_offset_minutes_over_59_are_invalid(self):
+        result = run(EntryTimeEpoch=MISSING, EntryTimeUtc="2025-02-10T19:27:26+05:99")
+        assert result.status == "rejected"
+
+    def test_a_temperature_that_is_not_an_object_gets_one_warning(self):
+        assert codes(run(Temperature=10.08)) == ["INVALID_TYPE"]
+
+    def test_a_fractional_account_id_is_dropped_with_a_warning(self):
+        result = run(AccountId=478.5)
+        assert result.device.account_id is None
+        assert "INVALID_TYPE" in codes(result)

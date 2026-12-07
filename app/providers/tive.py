@@ -7,11 +7,13 @@ from app.transform.common import (
     BATTERY_RANGE,
     HUMIDITY_RANGE,
     LUX_RANGE,
+    UNSCALED_SENTINELS,
     IssueCollector,
     Range,
     accuracy_category,
     boolean,
     in_range,
+    is_sentinel,
     iso,
     measurement,
     num,
@@ -54,7 +56,12 @@ IMEI_PATTERN = re.compile(r"[0-9]{15}")
 
 
 def has_device_id(raw: Json) -> bool:
-    return raw.get("DeviceId") not in (None, "")
+    value = raw.get("DeviceId")
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() != ""
+    return True
 
 
 def device_name_needing_imei_lookup(raw: Any) -> str | None:
@@ -113,9 +120,18 @@ def epoch_to_ms(raw: Json, c: IssueCollector) -> int | None:
 
 
 def resolve_timestamp(raw: Json, now: int, c: IssueCollector) -> int | None:
-    from_epoch = epoch_to_ms(raw, c)
+    epoch_issues = IssueCollector()
+    from_epoch = epoch_to_ms(raw, epoch_issues)
+    if from_epoch is not None and not plausible_time(from_epoch, now, "EntryTimeEpoch", "payload", epoch_issues):
+        from_epoch = None
+
     utc_str = string(raw, "EntryTimeUtc")
     from_utc = parse_iso_with_offset(utc_str)
+    if from_epoch is None and from_utc is not None:
+        for issue in epoch_issues.issues:
+            issue.severity = "warning"
+    c.issues.extend(epoch_issues.issues)
+
     if utc_str is not None and from_utc is None:
         message = "EntryTimeUtc is not an ISO-8601 time with Z or an offset; ignored"
         c.warn("payload", "INVALID_TIMESTAMP", "EntryTimeUtc", message, utc_str)
@@ -125,7 +141,8 @@ def resolve_timestamp(raw: Json, now: int, c: IssueCollector) -> int | None:
     ts = from_epoch
     if ts is None and from_utc is not None:
         ts = from_utc
-        c.warn("payload", "TIMESTAMP_FROM_UTC_STRING", "EntryTimeUtc", "EntryTimeEpoch missing; used EntryTimeUtc")
+        message = "EntryTimeEpoch missing or unusable; used EntryTimeUtc"
+        c.warn("payload", "TIMESTAMP_FROM_UTC_STRING", "EntryTimeUtc", message)
     elif ts is not None and from_utc is not None and abs(ts - from_utc) > UTC_MISMATCH_TOLERANCE_MS:
         diff_ms = ts - from_utc
         hint = ""
@@ -201,7 +218,7 @@ def accelerometer_of(raw: Json, c: IssueCollector) -> PxAccelerometer | None:
 
 def sensor_of(raw: Json, device_id: str, imei: str, ts: int, c: IssueCollector) -> PxSensor:
     temperature_block = obj(raw, "Temperature", "sensor", c)
-    if not temperature_block:
+    if raw.get("Temperature") is None:
         c.warn("sensor", "MISSING_TEMPERATURE", "Temperature", "Temperature block missing; temperature is null")
 
     humidity_block = obj(raw, "Humidity", "sensor", c)
@@ -212,7 +229,9 @@ def sensor_of(raw: Json, device_id: str, imei: str, ts: int, c: IssueCollector) 
 
     temperature = temperature_c(temperature_block, "Temperature", "sensor", c)
     humidity = measurement(humidity, HUMIDITY_RANGE, "Humidity.Percentage", "sensor", c)
-    lux = measurement(lux, LUX_RANGE, "Light.Lux", "sensor", c)
+    if is_sentinel(lux, "Light.Lux", "sensor", c, sentinels=UNSCALED_SENTINELS):
+        lux = None
+    lux = in_range(lux, LUX_RANGE, "Light.Lux", "sensor", c)
     accelerometer = accelerometer_of(raw, c)
 
     return PxSensor(
@@ -235,14 +254,18 @@ ACCURACY_UNITS = (("Meters", 1), ("Kilometers", 1000), ("Miles", 1609.344))
 
 def accuracy_meters(loc: Json, c: IssueCollector) -> int | None:
     accuracy = obj(loc, "Accuracy", "location", c, path="Location.Accuracy")
-    meters = None
     for unit, meters_per_unit in ACCURACY_UNITS:
-        amount = num(accuracy, unit, "location", c, path=f"Location.Accuracy.{unit}")
-        if amount is not None:
-            meters = amount * meters_per_unit
-            break
-    meters = in_range(meters, ACCURACY_RANGE_M, "Location.Accuracy.Meters", "location", c)
-    return round_int(meters)
+        path = f"Location.Accuracy.{unit}"
+        amount = num(accuracy, unit, "location", c, path=path)
+        if amount is None:
+            continue
+        unit_max = ACCURACY_RANGE_M.max / meters_per_unit
+        amount = in_range(amount, Range(0, unit_max), path, "location", c)
+        if amount is None:
+            return None
+        meters = amount * meters_per_unit
+        return round_int(meters)
+    return None
 
 
 def location_source(loc: Json, c: IssueCollector) -> str | None:
@@ -349,6 +372,8 @@ def transform_tive(raw: Any, ctx: AdapterContext) -> AdapterResult:
     account_id = None
     if raw_account_id is not None and is_safe_integer(raw_account_id):
         account_id = int(raw_account_id)
+    elif raw_account_id is not None:
+        c.warn("payload", "INVALID_TYPE", "AccountId", "AccountId is not an integer; dropped", raw_account_id)
     device = DeviceIdentity(
         device_id=device_name,
         hardware_id=imei,
@@ -375,7 +400,7 @@ tive_adapter = ProviderAdapter(
     slug="tive",
     provider=PROVIDER,
     device_type=DEVICE_TYPE,
-    transform_version="tive@2",
+    transform_version="tive@3",
     transform=transform_tive,
     device_name_to_resolve=device_name_needing_imei_lookup,
 )

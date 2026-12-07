@@ -22,7 +22,8 @@ describe("capture", () => {
     const res = await capture(post({ "x-request-id": "abc-1" }, "{not json"), e);
     expect(res.status).toBe(202);
     expect(await res.json()).toEqual({ request_id: "abc-1", status: "queued", provider: "tive" });
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ provider: "tive", body: "{not json", apiKey: KEY, requestId: "abc-1" }));
+    const body = new TextEncoder().encode("{not json");
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ provider: "tive", body, apiKey: KEY, requestId: "abc-1" }), { contentType: "v8" });
   });
 
   it.each([
@@ -56,10 +57,10 @@ describe("capture", () => {
     expect((await capture(post({ "content-type": "application/vnd.tive+json" }), env().env)).status).toBe(202);
   });
 
-  it("delivers directly a body that escaping would push past the queue's message limit", async () => {
+  it("delivers directly a message that its headers push past the queue's limit", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "accepted" })));
     const { send, env: e } = env();
-    const res = await capture(post({}, '"'.repeat(70_000)), e);
+    const res = await capture(post({ "x-tive-signature": "v".repeat(10_000) }, "x".repeat(119_000)), e);
     expect([res.headers.get("x-ingest-path"), send.mock.calls.length]).toEqual(["direct", 0]);
   });
 
@@ -83,7 +84,18 @@ describe("capture", () => {
   it("keeps the Tive signature and the exact body bytes for the API to verify", async () => {
     const { send, env: e } = env();
     await capture(post({ "x-tive-signature": "t=1,v1=abc" }, "\uFEFF{}"), e);
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ body: "\uFEFF{}", signature: "t=1,v1=abc" }));
+    const body = new TextEncoder().encode("\uFEFF{}");
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ body, signature: "t=1,v1=abc" }), { contentType: "v8" });
+  });
+
+  it("queues bytes that are not valid UTF-8 unchanged", async () => {
+    const { send, env: e } = env();
+    const raw = new Uint8Array([0x22, 0xff, 0x22]);
+    await capture(new Request("http://edge/api/webhook/tive", { method: "POST", headers: { "x-api-key": KEY }, body: raw }), e);
+    const queued = (send.mock.calls[0] as unknown as [Delivery])[0];
+    const bytes = new Uint8Array(await new Response(queued.body).arrayBuffer());
+    expect(bytes).toEqual(raw);
+    expect(send.mock.calls[0]).toContainEqual({ contentType: "v8" });
   });
 
   it("marks a queued delivery", async () => {
@@ -98,7 +110,8 @@ describe("capture", () => {
     const res = await capture(post({ "x-request-id": "d1" }, '{"a":1}'), e);
     expect([res.status, res.headers.get("x-ingest-path"), await res.json()]).toEqual([200, "direct", { status: "accepted" }]);
     const [url, init] = api.mock.calls[0] as unknown as [string, RequestInit];
-    expect([url, init.body, (init.headers as Record<string, string>)["x-request-id"]]).toEqual(["http://api/api/webhook/tive", '{"a":1}', "d1"]);
+    const body = new TextDecoder().decode(init.body as Uint8Array);
+    expect([url, body, (init.headers as Record<string, string>)["x-request-id"]]).toEqual(["http://api/api/webhook/tive", '{"a":1}', "d1"]);
   });
 
   it("passes the API's answer through unchanged, including a 422 or a 503 with Retry-After", async () => {

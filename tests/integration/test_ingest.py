@@ -114,6 +114,39 @@ class TestDeviceRegistry:
         assert device["device_name"] == "RENAMED"
 
 
+class TestMetadataFromOlderDeliveries:
+    def gps(self, epoch, **overrides):
+        payload = sample("GPS Location Shipment") | {"EntryTimeEpoch": epoch} | overrides
+        return payload
+
+    def test_an_older_delivery_does_not_overwrite_newer_metadata(self, conn):
+        newer = self.gps(1739302046000, EntityName="NEW-ENT", AccountId=2)
+        newer["Shipment"] = newer["Shipment"] | {"Carrier": "UPS-NEW"}
+        older = self.gps(1739298446000, EntityName="OLD-ENT", AccountId=1)
+        older["Shipment"] = older["Shipment"] | {"Carrier": "FEDEX-OLD"}
+        ingest(conn, newer)
+        ingest(conn, older)
+        device = conn.execute("select entity_name, account_id from devices where device_imei = '866088073468440'")
+        assert device.fetchone() == {"entity_name": "NEW-ENT", "account_id": 2}
+        shipment = conn.execute("select carrier from shipments").fetchone()
+        assert shipment["carrier"] == "UPS-NEW"
+
+    def test_a_conflicting_delivery_does_not_rename_the_device(self, conn):
+        ingest(conn, sample("Minimal Data Payload"))
+        result = ingest(conn, sample("Minimal Data Payload") | {"DeviceName": "EVIL", "Temperature": {"Celsius": 9}})
+        assert result.status == "conflict"
+        device = conn.execute("select device_name from devices where device_imei = '866088073468442'").fetchone()
+        assert device["device_name"] == "D456789"
+
+    def test_a_shipment_endpoint_is_replaced_as_a_unit(self, conn):
+        ingest(conn, self.gps(1739302046000))
+        later = self.gps(1739305646000)
+        later["Shipment"] = later["Shipment"] | {"ShipTo": {"Latitude": 40.71, "Longitude": -74.0}}
+        ingest(conn, later)
+        shipment = conn.execute("select ship_to_lat, ship_to_lng, ship_to_address from shipments").fetchone()
+        assert shipment == {"ship_to_lat": 40.71, "ship_to_lng": -74.0, "ship_to_address": None}
+
+
 class TestTransactionalSafety:
     def test_everything_rolls_back_when_a_statement_fails(self, conn):
         conn.execute(

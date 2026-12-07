@@ -4,6 +4,7 @@ from .types import PxAddress
 
 REGION_POSTAL = re.compile(r"([A-Z]{2,3})(?:\s+([A-Z0-9][A-Z0-9 -]{1,9}))?", re.ASCII)
 POSTAL_ONLY = re.compile(r"(?=.*\d)[A-Z0-9][A-Z0-9 -]{2,9}", re.ASCII)
+STATE_ONLY = re.compile(r"[A-Z]{2,3}", re.ASCII)
 HAS_DIGIT = re.compile(r"\d", re.ASCII)
 
 
@@ -29,8 +30,11 @@ def parse_formatted_address(formatted: str | None) -> PxAddress | None:
         parts.pop()
     elif POSTAL_ONLY.fullmatch(parts[-1]):
         address["postal_code"] = parts.pop()
+        if len(parts) > 1 and STATE_ONLY.fullmatch(parts[-1]):
+            address["state"] = parts.pop()
     elif len(parts) > 1:
         return address
 
-    address["locality"] = parts.pop() if parts else None
+    if parts and not HAS_DIGIT.search(parts[-1]):
+        address["locality"] = parts.pop()
     return address

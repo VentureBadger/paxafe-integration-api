@@ -85,6 +85,10 @@ def test_full_us_address_leaves_street_null():
         ("Bronx, New York 10474, USA", {"locality": None, "state": None, "postal_code": None, "country": "USA"}),
         ("Bronx, NY 10474", {"locality": "Bronx", "state": "NY", "postal_code": "10474", "country": None}),
         ("Mexico City, CDMX, Mexico", {"locality": None, "state": None, "country": "Mexico"}),
+        ("Miami, FL, 33101, USA", {"locality": "Miami", "state": "FL", "postal_code": "33101", "country": "USA"}),
+        ("Toronto, ON, M5V 3L9, Canada", {"locality": "Toronto", "state": "ON", "postal_code": "M5V 3L9"}),
+        ("Sydney NSW 2000, Australia", {"locality": None, "country": "Australia"}),
+        ("London EC1A 1BB, UK", {"locality": None, "country": "UK"}),
     ],
 )
 def test_address_parts(text, expected):

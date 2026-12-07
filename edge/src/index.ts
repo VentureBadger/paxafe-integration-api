@@ -6,7 +6,7 @@ export interface Env {
 
 export interface Delivery {
   provider: string;
-  body: string;
+  body: Uint8Array | string;
   apiKey: string;
   requestId: string;
   receivedAt: string;
@@ -59,17 +59,22 @@ function scopeFor(env: Env, hash: string): string[] | undefined {
   }
 }
 
-async function readCapped(req: Request): Promise<string | null> {
+async function readCapped(req: Request): Promise<Uint8Array | null> {
   if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) return null;
-  const decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
-  let text = "";
+  const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of (req.body ?? []) as AsyncIterable<Uint8Array>) {
     size += chunk.byteLength;
     if (size > MAX_BODY_BYTES) return null;
-    text += decoder.decode(chunk, { stream: true });
+    chunks.push(chunk);
   }
-  return text + decoder.decode();
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
 }
 
 function reply(status: number, body: Record<string, unknown>, headers: Record<string, string> = {}) {
@@ -103,13 +108,14 @@ export async function capture(req: Request, env: Env): Promise<Response> {
 
   const signature = req.headers.get("x-tive-signature") ?? undefined;
   const message: Delivery = { provider, body, apiKey: key, requestId, receivedAt: new Date().toISOString(), signature };
-  const bytes = new TextEncoder().encode(JSON.stringify(message)).byteLength;
+  const metadata = JSON.stringify({ ...message, body: "" });
+  const bytes = new TextEncoder().encode(metadata).byteLength + body.byteLength;
   if (bytes > MAX_MESSAGE_BYTES) {
     log("info", "too large for the queue, delivering directly", { request_id: requestId, provider, bytes });
     return deliverDirectly(env, message);
   }
   try {
-    await env.INGEST.send(message);
+    await env.INGEST.send(message, { contentType: "v8" });
   } catch (err) {
     log("warn", "enqueue failed, delivering directly", { request_id: requestId, provider, error: String(err) });
     return deliverDirectly(env, message);

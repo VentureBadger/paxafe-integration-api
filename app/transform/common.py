@@ -7,7 +7,8 @@ from .numbers import Number, coerce_number, fmt
 from .types import Issue, IssueCode, Json, Scope
 
 # Firmware reports a missing or faulty probe as int16 min/max, sometimes scaled by 1/10 or 1/100.
-SENSOR_SENTINELS = {-32768, -32767, 32767, -3276.8, -3276.7, 3276.7, -327.68, -327.67, 327.67}
+SENSOR_SENTINELS: set[float] = {-32768, -32767, 32767, -3276.8, -3276.7, 3276.7, -327.68, -327.67, 327.67}
+UNSCALED_SENTINELS: set[float] = {-32768, -32767, 32767}
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,7 @@ class Range:
 
 # Low enough for liquid-nitrogen dry shippers (about -196 °C).
 TEMPERATURE_RANGE_C = Range(-200, 100)
+TEMPERATURE_RANGE_F = Range(-328, 212)
 HUMIDITY_RANGE = Range(0, 100)
 LUX_RANGE = Range(0, 200_000)
 BATTERY_RANGE = Range(0, 100)
@@ -114,8 +116,10 @@ def boolean(parent: Json | None, key: str) -> bool | None:
     return value
 
 
-def is_sentinel(value: Number | None, path: str, scope: Scope, c: IssueCollector) -> bool:
-    if value is None or value not in SENSOR_SENTINELS:
+def is_sentinel(
+    value: Number | None, path: str, scope: Scope, c: IssueCollector, sentinels: set[float] = SENSOR_SENTINELS
+) -> bool:
+    if value is None or value not in sentinels:
         return False
     c.warn(
         scope,
@@ -172,10 +176,10 @@ def temperature_c(block: Json | None, path: str, scope: Scope, c: IssueCollector
         return celsius
     if raw_c is not None or from_f is None:
         return None
-    derived = in_range(from_f, TEMPERATURE_RANGE_C, fahrenheit_path, scope, c)
-    if derived is not None:
-        c.warn(scope, "TEMPERATURE_DERIVED_FROM_FAHRENHEIT", path, f"{path}.Celsius missing; converted from Fahrenheit")
-    return derived
+    if in_range(raw_f, TEMPERATURE_RANGE_F, fahrenheit_path, scope, c) is None:
+        return None
+    c.warn(scope, "TEMPERATURE_DERIVED_FROM_FAHRENHEIT", path, f"{path}.Celsius missing; converted from Fahrenheit")
+    return from_f
 
 
 def valid_coordinates(lat: Number | None, lon: Number | None, path: str, c: IssueCollector) -> bool:
@@ -219,6 +223,8 @@ def parse_iso_with_offset(value: Any) -> int | None:
 
     offset = timedelta(0)
     if not zulu:
+        if int(offset_minutes) > 59:
+            return None
         offset = timedelta(hours=int(offset_hours), minutes=int(offset_minutes))
         if sign == "-":
             offset = -offset

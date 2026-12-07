@@ -34,7 +34,9 @@ def api(conn, monkeypatch):
 
 
 def post(api, body, headers=None, provider="tive"):
-    content = body if isinstance(body, str) else json.dumps(body)
+    content = body
+    if not isinstance(body, (str, bytes)):
+        content = json.dumps(body)
     return api.post(
         f"/api/webhook/{provider}",
         content=content,
@@ -141,6 +143,20 @@ class TestWebhook:
         assert post(api, []).status_code == 400
         assert post(api, [sample("Minimal Data Payload")] * 101).status_code == 400
 
+    def test_a_rejected_batch_is_recorded(self, api, conn):
+        res = post(api, [])
+        assert (res.status_code, res.json()["error"]) == (400, "invalid_batch")
+        event = conn.execute("select raw_body, status from ingest_events where id = %s", [res.json()["event_id"]])
+        assert event.fetchone() == {"raw_body": "[]", "status": "rejected"}
+
+    def test_400_for_a_body_that_is_not_utf8_and_the_body_is_kept(self, api, conn):
+        first = post(api, b'{"DeviceName": "DEV\xff"}')
+        second = post(api, b'{"DeviceName": "DEV\xfe"}')
+        assert (first.status_code, first.json()["error"]) == (400, "invalid_json")
+        assert second.json()["event_id"] != first.json()["event_id"]
+        event = conn.execute("select raw_body, status from ingest_events where id = %s", [first.json()["event_id"]])
+        assert event.fetchone() == {"raw_body": '{"DeviceName": "DEV\ufffd"}', "status": "rejected"}
+
 
 class TestProviderRouting:
     def test_401_before_404_so_the_provider_list_is_not_public(self, api):
@@ -189,7 +205,7 @@ class TestReads:
         assert (sensor["device_id"], sensor["_probe_temperature"], sensor["_transform_version"]) == (
             "A571992",
             9.94,
-            "tive@2",
+            "tive@3",
         )
         assert sensor["_extras"]["cellular_signal_strength"] == "Poor"
         assert detail["location"][0]["address"]["locality"] == "Bronx"

@@ -167,7 +167,7 @@ Adapter = Annotated[ProviderAdapter, Depends(scoped_adapter)]
 
 
 # Depends on Adapter so that 401, 404 and 403 are decided before 415 and 413.
-async def json_body(request: Request, adapter: Adapter) -> str:
+async def json_body(request: Request, adapter: Adapter) -> bytes:
     content_type = request.headers.get("content-type", "")
     if content_type and not JSON_CONTENT_TYPE.match(content_type):
         raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
@@ -187,7 +187,7 @@ async def json_body(request: Request, adapter: Adapter) -> str:
         signature = request.headers.get("x-tive-signature")
         if secrets and not valid_tive_signature(signature, bytes(body), secrets):
             raise ApiError(401, "invalid_signature", "Missing or invalid X-Tive-Signature")
-    return body.decode("utf-8", errors="replace")
+    return bytes(body)
 
 
 def jsonb_safe_text(text: str) -> bool:
@@ -229,12 +229,36 @@ def finite_float(text: str) -> float:
     return value
 
 
-def parse_body(body: str) -> tuple[Any, str | None]:
+def parse_body(body: bytes) -> tuple[Any, str | None]:
     try:
-        value = json.loads(body, parse_constant=reject_constant, parse_float=finite_float)
+        text = body.decode("utf-8")
+    except UnicodeDecodeError as err:
+        return None, f"Body is not valid UTF-8: {err}"
+    try:
+        value = json.loads(text, parse_constant=reject_constant, parse_float=finite_float)
     except (ValueError, RecursionError) as err:
         return None, f"Body is not valid JSON: {err}"
     return value, jsonb_problem(value)
+
+
+def rejected_body(
+    conn: Conn,
+    adapter: ProviderAdapter,
+    body: bytes,
+    ctx: IngestContext,
+    fields: dict[str, Any],
+    code: str,
+    message: str,
+) -> ApiError:
+    text = body.decode("utf-8", errors="replace")
+    extra = {}
+    try:
+        event_id = record_unparseable_body(conn, adapter.provider, text, ctx, message)
+        fields["event_id"] = event_id
+        extra["event_id"] = event_id
+    except Exception as err:
+        log("error", "failed to record unparseable body", request_id=ctx.request_id, **error_fields(err))
+    return ApiError(400, code, message, extra)
 
 
 @app.get("/", include_in_schema=False)
@@ -244,20 +268,13 @@ def index() -> RedirectResponse:
 
 @app.post("/api/webhook/{provider}", name="webhook", summary="Ingest one delivery, or a batch of up to 100")
 def webhook(
-    request: Request, client: Client, adapter: Adapter, body: Annotated[str, Depends(json_body)], conn: DB
+    request: Request, client: Client, adapter: Adapter, body: Annotated[bytes, Depends(json_body)], conn: DB
 ) -> JSONResponse:
     ctx = IngestContext(request.state.request_id, client.id)
     fields = request.state.log_fields
     value, error = parse_body(body)
     if error:
-        extra = {}
-        try:
-            event_id = record_unparseable_body(conn, adapter.provider, body, ctx, error)
-            fields["event_id"] = event_id
-            extra["event_id"] = event_id
-        except Exception as err:
-            log("error", "failed to record unparseable body", request_id=ctx.request_id, **error_fields(err))
-        raise ApiError(400, "invalid_json", error, extra)
+        raise rejected_body(conn, adapter, body, ctx, fields, "invalid_json", error)
 
     if not isinstance(value, list):
         result = ingest_payload(conn, adapter, value, ctx)
@@ -272,7 +289,8 @@ def webhook(
         return JSONResponse(result.to_dict(), http_status_for(result.status))
 
     if not 1 <= len(value) <= MAX_BATCH_SIZE:
-        raise ApiError(400, "invalid_batch", f"A batch must contain 1-{MAX_BATCH_SIZE} payloads")
+        message = f"A batch must contain 1-{MAX_BATCH_SIZE} payloads"
+        raise rejected_body(conn, adapter, body, ctx, fields, "invalid_batch", message)
     results = []
     for i, item in enumerate(value):
         item_ctx = IngestContext(f"{ctx.request_id}:{i}", client.id)

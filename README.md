@@ -52,8 +52,8 @@ curl -X POST localhost:3100/api/webhook/tive \
 ### Tests
 
 ```bash
-uv run pytest tests/unit   # 168 tests, no database needed
-uv run pytest              # 234 tests: unit + integration against the paxafe_test database
+uv run pytest tests/unit   # 184 tests, no database needed
+uv run pytest              # 258 tests: unit + integration against the paxafe_test database
 uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
 
@@ -139,7 +139,7 @@ The delivery's `status` is `accepted` or `partial` if anything was stored, other
 | `provider` / `type` | | `Tive` / `Active` |
 | `temperature` | `Temperature.Celsius` | 2 dp. From `Fahrenheit` if Celsius is missing. Sentinels and values outside [−200, 100] °C become null. |
 | `humidity` | `Humidity.Percentage` | 1 dp, [0, 100], sentinels null |
-| `light_level` | `Light.Lux` | 1 dp, [0, 200 000], sentinels null |
+| `light_level` | `Light.Lux` | 1 dp, [0, 200 000]. Only the unscaled sentinels (−32768, −32767, 32767) become null: 3276.7 and 327.67 lux are real light levels. |
 | `accelerometer.{x,y,z}` | `Accelerometer.{X,Y,Z}` | 3 dp, ±16 g |
 | `accelerometer.magnitude` | `Accelerometer.G` | 3 dp, [0, 28] g. The whole object is null if every value is. |
 | `tilt`, `box_open`, `altitude`, `cellular_network_type`, `cellular_operator` | | null: Tive does not report them |
@@ -256,7 +256,7 @@ Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx w
 | record error | That record is dropped, the other kept; `partial` | latitude 95, (0, 0), missing Location |
 | warning | Value nulled or corrected and flagged | sentinels, out-of-range values, numeric strings, epoch in seconds |
 
-Every delivery that passes authentication and the size check is in `ingest_events`, including unparseable bodies. Issue codes are also stored per reading (`quality_flags`), so "temperatures that came from a coerced value" is one query.
+Every delivery that passes authentication and the size check is in `ingest_events`, including unparseable bodies, bodies that are not UTF-8 and batches outside 1–100 items (all 400). Issue codes are also stored per reading (`quality_flags`), so "temperatures that came from a coerced value" is one query.
 
 ### Idempotency
 
@@ -268,13 +268,15 @@ Every delivery that passes authentication and the size check is in `ingest_event
 Every event and reading records the `transform_version` that produced it. After a mapping fix, stored raw payloads can be replayed:
 
 ```bash
-uv run paxafe reprocess --dry-run                 # per-event transactions, all rolled back
+uv run paxafe reprocess --dry-run                 # one transaction, rolled back at the end
 uv run paxafe reprocess --provider Tive --stale      # only rows from an older version
 uv run paxafe reprocess --since 2026-12-01 --until 2026-12-05 --limit 1000
 uv run paxafe reprocess --event <uuid> --event <uuid>
 ```
 
-Reprocessing uses the same first-write-wins upsert. It updates a row only if this event owns it, never another event's row. A previously rejected event can become accepted. Readings a new mapping no longer produces are reported, not deleted. It pages through history in batches of 100, one transaction per event.
+Reprocessing uses the same first-write-wins upsert. It updates a row only if this event owns it, never another event's row. A previously rejected event can become accepted. Readings a new mapping no longer produces are reported, not deleted. It pages through history in batches of 100, one transaction per event. An event that fails to replay is logged and listed under `failed`, and the run continues.
+
+A dry run is one transaction, so each replay sees what the earlier ones would have written. It holds its row locks until it ends, which blocks live ingest for those devices: run it off-peak or with `--limit`.
 
 One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is computed against the fixes that existed when a reading arrived, so out-of-order arrivals can change it. In production I'd re-check a device's neighbouring fixes when a late reading lands.
 
@@ -284,8 +286,8 @@ One limitation, found by a dry run on my dev data: `IMPLAUSIBLE_MOVEMENT` is com
 |---|---|
 | `ingest_events` | Append-only: raw payload (or raw body), hash, status, issues, request id, client, timing |
 | `sensor_readings` / `location_readings` | Primary key `(device_imei, recorded_at, provider)`. Typed `numeric` columns at contract precision, `quality_flags`, `transform_version`, and the exact validated record in `px_payload`. |
-| `devices` | Keyed by `(provider, device_imei)`; the column holds the vendor's hardware id (an IMEI for Tive). Only a newer reading can rename a device. |
-| `shipments` | Merged with `COALESCE`, so a sparse payload can't erase known fields |
+| `devices` | Keyed by `(provider, device_imei)`; the column holds the vendor's hardware id (an IMEI for Tive). Only a newer stored reading changes its name, entity or account; a delivery that stores nothing changes nothing. |
+| `shipments` | Only a delivery with a newer reading (`last_reading_at`) updates it. Fields merge with `COALESCE`, so a sparse payload can't erase them; a ship-from or ship-to endpoint is replaced as a whole. |
 | `api_clients` | SHA-256 hash of each key, `allowed_providers`, revocation, `last_used_at` (written at most once a minute) |
 
 Every query has an index, checked with `EXPLAIN`:
@@ -363,7 +365,7 @@ RLS is on with no policies, and a second migration revokes every grant Supabase 
 1. `device_id` is `DeviceName`, as the PAXAFE schema says. `EntityName` is stored but never used for identity.
 2. A missing `DeviceId` is resolved only if exactly one IMEI has used that `DeviceName` for this provider; otherwise the payload is rejected rather than guessed. A rejected payload can be recovered later with `uv run paxafe reprocess --event <id>`.
 3. `EntryTimeEpoch` is authoritative; a disagreeing `EntryTimeUtc` is reported. A UTC string without an offset is ignored, not read in the server's timezone.
-4. Sentinels (−32768, −32767, 32767 and their ÷10 and ÷100 forms) mean "no reading" for temperature, probe, humidity, light and accelerometer values.
+4. Sentinels (−32768, −32767, 32767 and their ÷10 and ÷100 forms) mean "no reading" for temperature, probe, humidity and accelerometer values. Light uses only the unscaled forms.
 5. Temperature plausibility is [−200, 100] °C, wide enough for LN2 dry shippers (about −190 °C).
 6. `ProbeTemperature` is a different sensor and never replaces `Temperature`.
 7. `street` stays null, as in the PAXAFE example; the full address is always kept.

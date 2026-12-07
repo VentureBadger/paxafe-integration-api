@@ -5,6 +5,7 @@ import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Literal
 
 import psycopg
@@ -295,9 +296,8 @@ def flags_for(issues_by_reading: dict[int | None, list[Issue]], scope: str, inde
     return flags
 
 
-def upsert_device(conn: Conn, adapter: ProviderAdapter, result: AdapterResult) -> None:
+def upsert_device(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, latest: datetime) -> None:
     d = result.device
-    latest = to_datetime(max(r.timestamp for r in result.readings))
     conn.execute(
         """
         insert into devices (provider, device_imei, device_name, entity_name, account_id, last_reading_at)
@@ -305,8 +305,10 @@ def upsert_device(conn: Conn, adapter: ProviderAdapter, result: AdapterResult) -
         on conflict (provider, device_imei) do update set
           device_name = case when excluded.last_reading_at >= coalesce(devices.last_reading_at, '-infinity')
                              then excluded.device_name else devices.device_name end,
-          entity_name = coalesce(excluded.entity_name, devices.entity_name),
-          account_id = coalesce(excluded.account_id, devices.account_id),
+          entity_name = case when excluded.last_reading_at >= coalesce(devices.last_reading_at, '-infinity')
+                             then coalesce(excluded.entity_name, devices.entity_name) else devices.entity_name end,
+          account_id = case when excluded.last_reading_at >= coalesce(devices.last_reading_at, '-infinity')
+                            then coalesce(excluded.account_id, devices.account_id) else devices.account_id end,
           last_seen_at = now(),
           last_reading_at = greatest(devices.last_reading_at, excluded.last_reading_at)
         """,
@@ -320,26 +322,34 @@ def endpoint_columns(endpoint: ShipmentEndpoint | None) -> list[Any]:
     return [endpoint.latitude, endpoint.longitude, endpoint.address]
 
 
-def upsert_shipment(conn: Conn, result: AdapterResult) -> None:
+def upsert_shipment(conn: Conn, result: AdapterResult, latest: datetime) -> None:
     s = result.shipment
     if not s:
         return
     conn.execute(
         """
         insert into shipments (shipment_id, public_shipment_id, description, carrier,
-          ship_from_lat, ship_from_lng, ship_from_address, ship_to_lat, ship_to_lng, ship_to_address)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+          ship_from_lat, ship_from_lng, ship_from_address, ship_to_lat, ship_to_lng, ship_to_address, last_reading_at)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (shipment_id) do update set
           public_shipment_id = coalesce(excluded.public_shipment_id, shipments.public_shipment_id),
           description = coalesce(excluded.description, shipments.description),
           carrier = coalesce(excluded.carrier, shipments.carrier),
-          ship_from_lat = coalesce(excluded.ship_from_lat, shipments.ship_from_lat),
-          ship_from_lng = coalesce(excluded.ship_from_lng, shipments.ship_from_lng),
-          ship_from_address = coalesce(excluded.ship_from_address, shipments.ship_from_address),
-          ship_to_lat = coalesce(excluded.ship_to_lat, shipments.ship_to_lat),
-          ship_to_lng = coalesce(excluded.ship_to_lng, shipments.ship_to_lng),
-          ship_to_address = coalesce(excluded.ship_to_address, shipments.ship_to_address),
-          last_seen_at = now()
+          ship_from_lat = case when excluded.ship_from_lat is null and excluded.ship_from_address is null
+                               then shipments.ship_from_lat else excluded.ship_from_lat end,
+          ship_from_lng = case when excluded.ship_from_lat is null and excluded.ship_from_address is null
+                               then shipments.ship_from_lng else excluded.ship_from_lng end,
+          ship_from_address = case when excluded.ship_from_lat is null and excluded.ship_from_address is null
+                                   then shipments.ship_from_address else excluded.ship_from_address end,
+          ship_to_lat = case when excluded.ship_to_lat is null and excluded.ship_to_address is null
+                             then shipments.ship_to_lat else excluded.ship_to_lat end,
+          ship_to_lng = case when excluded.ship_to_lat is null and excluded.ship_to_address is null
+                             then shipments.ship_to_lng else excluded.ship_to_lng end,
+          ship_to_address = case when excluded.ship_to_lat is null and excluded.ship_to_address is null
+                                 then shipments.ship_to_address else excluded.ship_to_address end,
+          last_seen_at = now(),
+          last_reading_at = excluded.last_reading_at
+        where excluded.last_reading_at >= coalesce(shipments.last_reading_at, '-infinity')
         """,
         [
             s.shipment_id,
@@ -348,6 +358,7 @@ def upsert_shipment(conn: Conn, result: AdapterResult) -> None:
             s.carrier,
             *endpoint_columns(s.ship_from),
             *endpoint_columns(s.ship_to),
+            latest,
         ],
     )
 
@@ -394,11 +405,14 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
 
     readings: list[Json] = []
     outcomes: list[WriteOutcome] = []
+    stored_timestamps: list[int] = []
     scope: Scope
     for r in result.readings:
         sensor = sensor_outcomes.get(r.timestamp, "dropped")
         location = location_outcomes.get(r.timestamp, "dropped")
         outcomes += [sensor, location]
+        if sensor in STORED or location in STORED:
+            stored_timestamps.append(r.timestamp)
         for scope, outcome in (("sensor", sensor), ("location", location)):
             if outcome == "conflict":
                 message = f"Another delivery already stored a different {scope} reading for this device and time; the first one is kept"
@@ -414,8 +428,10 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
             }
         )
 
-    upsert_device(conn, adapter, result)
-    upsert_shipment(conn, result)
+    if stored_timestamps:
+        latest = to_datetime(max(stored_timestamps))
+        upsert_device(conn, adapter, result, latest)
+        upsert_shipment(conn, result, latest)
 
     status: IngestStatus
     if any(outcome in STORED for outcome in outcomes):

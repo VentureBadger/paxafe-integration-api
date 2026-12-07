@@ -123,3 +123,16 @@ def test_cli_reprocess_prints_its_summary(conn, monkeypatch, capsys):
     main(["reprocess", "--dry-run"])
     summary = json.loads(capsys.readouterr().out)
     assert (summary["dry_run"], summary["events"]) == (True, 13)
+
+
+def test_one_failing_event_does_not_stop_the_run(conn):
+    failing = tive(conn, sample("Minimal Data Payload") | {"EntryTimeEpoch": 1739474900000})
+    ingest_all_samples(conn)
+    conn.execute("delete from sensor_readings where event_id = %s", [failing.event_id])
+    conn.execute("create function fail() returns trigger language plpgsql as $$ begin raise exception 'boom'; end $$")
+    conn.execute(
+        f"create trigger fail before insert on sensor_readings for each row"
+        f" when (new.event_id = '{failing.event_id}') execute function fail()"
+    )
+    summary = reprocess_events(conn, ReprocessOptions())
+    assert (summary.events, summary.failed) == (13, [failing.event_id])
