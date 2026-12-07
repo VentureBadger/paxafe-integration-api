@@ -273,7 +273,7 @@ def webhook(
                 issue_codes.append(issue.code)
         fields["event_id"] = result.event_id
         fields["ingest_status"] = result.status
-        fields["stored"] = result.reading is not None
+        fields["stored"] = result.status in ("accepted", "partial")
         fields["issue_codes"] = issue_codes
         return JSONResponse(result.to_dict(), http_status_for(result.status))
 

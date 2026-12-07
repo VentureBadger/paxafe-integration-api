@@ -4,7 +4,10 @@
   "compatibility_date": "2026-11-01",
   "vars": { "API_URL": "http://localhost:3100" },
   "queues": {
-    "producers": [{ "binding": "INGEST", "queue": "paxafe-ingest" }],
+    "producers": [
+      { "binding": "INGEST", "queue": "paxafe-ingest" },
+      { "binding": "DEAD_LETTERS", "queue": "paxafe-ingest-dlq" }
+    ],
     "consumers": [
       {
         "queue": "paxafe-ingest",

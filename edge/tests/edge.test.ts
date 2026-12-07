@@ -5,7 +5,9 @@ const KEY = "pxf_local_dev_key";
 const KEY_HASH = "0342efb9758f3bdd8efe7d1f18af45ae176a6900e2759d294da1031f83b6a3ee";
 
 function env(send = vi.fn(async () => {})) {
-  return { send, env: { INGEST: { send }, API_URL: "http://api", EDGE_KEY_HASHES: `other, ${KEY_HASH}` } as unknown as Env };
+  const deadLetter = vi.fn(async () => {});
+  const e = { INGEST: { send }, DEAD_LETTERS: { send: deadLetter }, API_URL: "http://api", EDGE_KEY_HASHES: `other, ${KEY_HASH}` };
+  return { send, deadLetter, env: e as unknown as Env };
 }
 
 const post = (headers: Record<string, string>, body = "{}", path = "/api/webhook/tive") =>
@@ -180,11 +182,12 @@ describe("deliver", () => {
     expect(retryDelay(1, new Date(Date.now() + 61_000).toUTCString())).toBeGreaterThanOrEqual(60);
   });
 
-  it.each([401, 403])("keeps a %i for retry, then the DLQ: the edge and the API disagree about the key", async (status) => {
+  it.each([401, 403])("moves a %i straight to the dead-letter queue instead of retrying it", async (status) => {
     api(status);
     const m = message();
-    await deliver(m, env().env);
-    expect([m.ack.mock.calls.length, m.retry.mock.calls.length]).toEqual([0, 1]);
+    const e = env();
+    await deliver(m, e.env);
+    expect([m.ack.mock.calls.length, m.retry.mock.calls.length, e.deadLetter.mock.calls.length]).toEqual([1, 0, 1]);
   });
 
   it("retries a batch when any item asked to be retried", async () => {

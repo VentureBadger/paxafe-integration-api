@@ -1,6 +1,7 @@
 drop index ingest_events_replay_idx;
 alter table ingest_events drop column payload_sha256;
 alter table ingest_events drop column duplicate_of;
+update api_clients set revoked_at = now() where not is_active and revoked_at is null;
 alter table api_clients drop column is_active;
 alter table location_readings drop column street;
 alter table location_readings drop column locality;

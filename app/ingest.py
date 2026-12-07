@@ -12,7 +12,7 @@ from .db import Conn
 from .providers.base import AdapterContext, AdapterResult, NormalizedReading, ProviderAdapter, ShipmentEndpoint
 from .transform.common import to_datetime
 from .transform.contract import contract_errors
-from .transform.types import Issue, Json, PxLocation, PxSensor, Scope
+from .transform.types import Issue, Json, PxLocation, Scope
 
 TX_STATEMENT_TIMEOUT = "10s"
 TX_LOCK_TIMEOUT = "5s"
@@ -76,8 +76,8 @@ def http_status_for(status: IngestStatus) -> int:
 
 
 def contract_checked(
-    adapter: ProviderAdapter,
-    result: AdapterResult,
+    provider: str,
+    hardware_id: str | None,
     kind: Literal["sensor", "location"],
     record: Any,
     issues: list[Issue],
@@ -85,10 +85,10 @@ def contract_checked(
     if record is None:
         return None
     errors = contract_errors(kind, record)
-    provider = record.get("provider")
-    if provider != adapter.provider:
-        errors.append(f'provider is "{provider}", expected "{adapter.provider}"')
-    if record.get("device_imei") != result.device.hardware_id:
+    record_provider = record.get("provider")
+    if record_provider != provider:
+        errors.append(f'provider is "{record_provider}", expected "{provider}"')
+    if record.get("device_imei") != hardware_id:
         errors.append("device_imei does not match the delivery's device")
     if not errors:
         return record
@@ -103,8 +103,9 @@ def enforce_contract(adapter: ProviderAdapter, result: AdapterResult) -> Adapter
     if result.status == "rejected" or reading is None:
         return result
     issues = list(result.issues)
-    sensor = contract_checked(adapter, result, "sensor", reading.sensor, issues)
-    location = contract_checked(adapter, result, "location", reading.location, issues)
+    hardware_id = result.device.hardware_id
+    sensor = contract_checked(adapter.provider, hardware_id, "sensor", reading.sensor, issues)
+    location = contract_checked(adapter.provider, hardware_id, "location", reading.location, issues)
 
     if sensor is None and location is None:
         return replace(result, status="rejected", reading=None, issues=issues)
@@ -118,7 +119,9 @@ def enforce_contract(adapter: ProviderAdapter, result: AdapterResult) -> Adapter
 KEY_COLUMNS = ("device_imei", "recorded_at", "provider")
 
 
-def sensor_row(s: PxSensor, r: NormalizedReading) -> Json:
+def sensor_row(r: NormalizedReading) -> Json:
+    s = r.sensor
+    assert s is not None
     accel: Json = dict(s["accelerometer"] or {})
     return {
         "device_id": s["device_id"],
@@ -154,7 +157,7 @@ def location_row(loc: PxLocation) -> Json:
     }
 
 
-def write_reading(conn: Conn, table: str, row: Json, record: Json, event_id: str) -> WriteOutcome:
+def write_reading(conn: Conn, table: str, row: Json) -> WriteOutcome:
     names = list(row)
     mutable = [n for n in names if n not in KEY_COLUMNS and n != "event_id"]
     column_list = ", ".join(names)
@@ -181,9 +184,9 @@ def write_reading(conn: Conn, table: str, row: Json, record: Json, event_id: str
         [row["device_imei"], row["provider"], row["recorded_at"]],
     ).fetchone()
     assert existing is not None
-    if existing["event_id"] == event_id:
+    if existing["event_id"] == row["event_id"]:
         return "unchanged"
-    if existing["px_payload"] == record:
+    if existing["px_payload"] == row["px_payload"].obj:
         return "duplicate"
     return "conflict"
 
@@ -288,13 +291,13 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
     sensor: WriteOutcome = "dropped"
     if reading.sensor:
         record = dict(reading.sensor)
-        row = common(record, "sensor") | sensor_row(reading.sensor, reading)
-        sensor = write_reading(conn, "sensor_readings", row, record, event_id)
+        row = common(record, "sensor") | sensor_row(reading)
+        sensor = write_reading(conn, "sensor_readings", row)
     location: WriteOutcome = "dropped"
     if reading.location:
         record = dict(reading.location)
         row = common(record, "location") | location_row(reading.location)
-        location = write_reading(conn, "location_readings", row, record, event_id)
+        location = write_reading(conn, "location_readings", row)
 
     scope: Scope
     for scope, outcome in (("sensor", sensor), ("location", location)):
@@ -315,12 +318,12 @@ def persist_result(conn: Conn, adapter: ProviderAdapter, result: AdapterResult, 
         status = "conflict"
     else:
         status = "duplicate"
-    outcome_json = {
+    reading_result = {
         "timestamp": reading.timestamp,
         "sensor": {"stored": sensor in STORED, "outcome": sensor, "data": reading.sensor},
         "location": {"stored": location in STORED, "outcome": location, "data": reading.location},
     }
-    return Persisted(status, outcome_json, issues)
+    return Persisted(status, reading_result, issues)
 
 
 def unique_hardware_id_for_name(conn: Conn, adapter: ProviderAdapter, raw: Any) -> str | None:

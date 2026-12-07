@@ -169,8 +169,9 @@ class TestProviderRouting:
         def relabelled(raw, ctx):
             result = tive_adapter.transform(raw, ctx)
             r = result.reading
-            if r is not None:
+            if r is not None and r.sensor:
                 r.sensor = r.sensor | {"provider": "TagnTrac"}
+            if r is not None and r.location:
                 r.location = r.location | {"provider": "TagnTrac"}
             return result
 

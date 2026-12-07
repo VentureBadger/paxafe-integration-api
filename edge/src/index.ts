@@ -1,5 +1,6 @@
 export interface Env {
   INGEST: Queue<Delivery>;
+  DEAD_LETTERS: Queue<Delivery>;
   API_URL: string;
   EDGE_KEY_HASHES: string;
 }
@@ -147,7 +148,7 @@ function isRetryable(status: number, outcome: Outcome | null) {
     if (!results) return true;
     return results.some((r) => r.retry);
   }
-  return status >= 500 || [401, 403, 408, 429].includes(status);
+  return status >= 500 || [408, 429].includes(status);
 }
 
 function retryAfterSeconds(retryAfter: string | null) {
@@ -185,9 +186,12 @@ export async function deliver(message: Message<Delivery>, env: Env): Promise<voi
   }
   const outcome = (await res.json().catch(() => null)) as Outcome | null;
   const result = { ...fields, http_status: res.status, status: outcomeLabel(outcome) };
-  if (isRetryable(res.status, outcome)) {
-    const rejectedKey = res.status === 401 || res.status === 403;
-    log(rejectedKey ? "error" : "warn", "api failed, will retry", result);
+  if (res.status === 401 || res.status === 403) {
+    log("error", "api refused the key or signature, moved to the dead-letter queue", result);
+    await env.DEAD_LETTERS.send(d, { contentType: "v8" });
+    message.ack();
+  } else if (isRetryable(res.status, outcome)) {
+    log("warn", "api failed, will retry", result);
     message.retry({ delaySeconds: retryDelay(message.attempts, res.headers.get("retry-after")) });
   } else {
     log(res.status >= 400 ? "warn" : "info", "delivered", result);
