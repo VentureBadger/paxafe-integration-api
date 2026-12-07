@@ -29,7 +29,7 @@ jobs:
       - run: uv run mypy app
       - run: uv run pytest
       - name: requirements.txt matches uv.lock
-        run: uv export --no-dev --no-hashes --no-emit-project -q -o /tmp/req.txt && diff /tmp/req.txt requirements.txt
+        run: uv export --no-dev --no-hashes --no-emit-project -q -o requirements.txt && git diff --exit-code requirements.txt
 
   edge:
     runs-on: ubuntu-latest
