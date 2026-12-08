@@ -15,7 +15,7 @@ flowchart TB
     Edge --> Queue[(Queue: retries, then dead-letter)]
     Queue --> Auth
     Edge -. queue down .-> Auth
-    Sender[Mock sender · Next.js] --> Auth
+    Sender[Mock sender · Next.js] --> Edge
     subgraph API[Ingest API · FastAPI on Vercel]
         direction LR
         Auth[Key, scope, signature checks] --> Adapter[Tive adapter: raw to PAXAFE records] --> Contract[PAXAFE schema check]
@@ -25,7 +25,7 @@ flowchart TB
 
 - Every delivery is stored as a raw event first, so any payload can be reprocessed after a mapping fix.
 - Readings are first-write-wins per device and timestamp, so retries and duplicates are harmless.
-- Tive goes through the edge queue, which answers 202 at once and survives a database outage; other senders call the API directly and get the exact result.
+- Deliveries go through the edge queue, which answers 202 at once and survives a database outage. The API can also be called directly and then answers with the exact result.
 - A new vendor is one adapter file; the pipeline does not change.
 
 ## Live demo
@@ -238,7 +238,7 @@ Foreign keys on the reading tables are deferred. The event, device and shipment 
 
 The weakness is that capture depends on Postgres: if the transaction fails or the database is down, nothing is stored and the sender has to retry. Tive's own retry is thin. Its [webhook docs](https://developers.tive.com/docs/webhooks) say it retries once on a 5xx and then moves on, and they state no delay. Tive looks only at the status code, so the detailed answer body serves the mock sender and people debugging, not Tive. An outage longer than that one retry loses deliveries on this path, and they have to be backfilled from Tive's API.
 
-That is why Tive's webhook should point at the second front door, `edge/`, described next: it answers 202 in milliseconds and keeps retrying for about 2 hours. The synchronous endpoint stays for senders that want the exact answer at once, such as the mock sender, and as the fallback.
+That is why Tive's webhook should point at the second front door, `edge/`, described next: it answers 202 in milliseconds and keeps retrying for about 2 hours. The synchronous endpoint stays for senders that want the exact answer at once, and as the fallback.
 
 ### Edge queue (Cloudflare Workers + Queues)
 
@@ -256,7 +256,7 @@ Tive ──► Worker /api/webhook/{provider} ──► Cloudflare Queue ──�
 - The ingest code is unchanged. The consumer calls the same synchronous endpoint, which is already idempotent (first write wins), so the queue's at-least-once redelivery is harmless.
 - The Worker only lets known keys through: `EDGE_KEY_HASHES` is a comma-separated list of SHA-256 key hashes, each optionally followed by its providers (`<hash>:tive`, or `tive|<next provider>`), so an out-of-scope post gets 403 at the edge instead of a 202. A scope naming an unknown provider, or left empty after the colon, disables the key instead of opening it to every provider. Revoking a key means removing its hash here as well as `apikey-revoke`. If the API still refuses a key or signature (401/403), retrying cannot help, so the message goes straight to the dead-letter queue, to be replayed once the configuration is fixed.
 - The key travels inside the queue message, so the API applies the client's full scope. The cost: keys sit in queue and dead-letter messages, readable by anyone with access to the Cloudflare account. Production would enqueue a key hash and have the consumer authenticate with one service key.
-- The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender does exactly that when "Send through the edge queue" is ticked.
+- The result is read back with `GET /api/events?request_id=<id>` (the id from the 202). The mock sender does exactly that for every send when its `EDGE_URL` is set.
 - The queue is never a single point of failure. If the Worker cannot put a delivery on the queue, it posts it straight to this API and returns the API's own answer, marked `x-ingest-path: direct` (queued deliveries are marked `queued`). Only when the queue and the API are both down does the sender get 503 + `Retry-After`, which Tive retries once. If the Worker itself is down, the runbook step is pointing the Tive webhook back at this API's URL.
 - Retries back off from 2 s doubling to 5 min, plus up to 25% random spread so a backlog does not retry in lockstep. A `Retry-After` can lengthen a wait but never shorten it below the backoff. After 30 retries (about 2 hours) a message moves to `paxafe-ingest-dlq`, which keeps it for the queue's retention period (4 days by default) until replayed.
 - At most 5 consumer invocations run at once (`max_concurrency`), each posting up to 25 messages, so draining a backlog after an outage cannot open more connections than the database can take.
