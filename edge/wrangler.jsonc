@@ -2,7 +2,7 @@
   "name": "paxafe-edge",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  "vars": { "API_URL": "http://localhost:3100" },
+  "vars": { "API_URL": "https://tive-mock-sender-blh2.vercel.app" },
   "queues": {
     "producers": [
       { "binding": "INGEST", "queue": "paxafe-ingest" },

@@ -233,18 +233,19 @@ Tive ──► Worker /api/webhook/{provider} ──► Cloudflare Queue ──�
 - The queue is never a single point of failure. If the Worker cannot put a delivery on the queue, it posts it straight to this API and returns the API's own answer, marked `x-ingest-path: direct` (queued deliveries are marked `queued`). Only when the queue and the API are both down does the sender get 503 + `Retry-After`, which Tive retries once. If the Worker itself is down, the runbook step is pointing the Tive webhook back at this API's URL.
 - Retries back off from 2 s doubling to 5 min, plus up to 25% random spread so a backlog does not retry in lockstep. A `Retry-After` can lengthen a wait but never shorten it below the backoff. After 30 retries (about 2 hours) a message moves to `paxafe-ingest-dlq`, which keeps it for the queue's retention period (4 days by default) until replayed.
 - At most 5 consumer invocations run at once (`max_concurrency`), each posting up to 25 messages, so draining a backlog after an outage cannot open more connections than the database can take.
+- Spikes: the Worker only writes to the queue, so a burst costs the API nothing at intake. The consumer drains at most 5 batches of 25 at a time, which caps the load on the API and on Supabase's connection pool; extra traffic waits in the queue instead of turning into timeouts. A 429 or 5xx from the API backs the message off, so an overloaded API slows the drain rather than losing data.
 - Limits: bodies up to 120,000 bytes, counted as they stream in. A queue message holds 128 KB, and one that a large signature header pushes past that is delivered directly instead; `received_at` is when the API processed the delivery, the edge time is in the Worker's logs.
 
 Run it locally (it simulates the queue):
 
 ```bash
 cd edge && npm install
-cp .dev.vars.example .dev.vars   # allows pxf_local_dev_key
-npm run dev                      # http://localhost:8787, forwards to API_URL in wrangler.jsonc
+cp .dev.vars.example .dev.vars   # allows pxf_local_dev_key, points at localhost:3100
+npm run dev                      # http://localhost:8787, forwards to API_URL from .dev.vars
 npm test                         # 33 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
 ```
 
-Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, set `API_URL` to the deployed API in `wrangler.jsonc`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
+Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
 
 ### Accept what we can, report everything, never lose data
 

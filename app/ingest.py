@@ -414,7 +414,8 @@ def ingest_payload(conn: Conn, adapter: ProviderAdapter, raw: Any, ctx: IngestCo
     except psycopg.Error as err:
         if not is_data_error(err):
             raise
-        issue = Issue("UNSTORABLE_VALUE", "error", "payload", "$", f"The database refused a value: {err}")
+        message = f"The database refused a value (SQLSTATE {err.sqlstate})"
+        issue = Issue("UNSTORABLE_VALUE", "error", "payload", "$", message)
         rejected = {"status": "rejected", "raw_payload": Jsonb(raw), "issues": Jsonb([issue.to_dict()])}
         insert_event(conn, identity | rejected)
         return replace(response, issues=[issue])
