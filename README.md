@@ -119,7 +119,7 @@ The delivery's `status` is `accepted` or `partial` if anything was stored, other
 | HTTP | When | Retry? |
 |---|---|---|
 | `200` | `accepted`, `partial`, `duplicate`, `conflict` | No |
-| `207` | Batch: one result per item. An item that hit a transient error has `status: "error"`, `retry: true`. | Only those items |
+| `207` | Batch: one result per item. An item that hit a transient error has `status: "error"`, `retry: true`. | The whole batch; items already stored come back as `duplicate` |
 | `422` | `rejected`: no usable identity or timestamp, or a value the database refused. The raw payload is stored. | No |
 | `400` | Invalid JSON (including numbers too large to store, U+0000 or unpaired surrogates, nesting deeper than 32), which is stored as raw text; or a batch outside 1–100 | No |
 | `413` / `415` | Body over 256 KB / not JSON | No |
@@ -242,7 +242,7 @@ Run it locally (it simulates the queue):
 cd edge && npm install
 cp .dev.vars.example .dev.vars   # allows pxf_local_dev_key, points at localhost:3100
 npm run dev                      # http://localhost:8787, forwards to API_URL from .dev.vars
-npm test                         # 33 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
+npm test                         # 34 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
 ```
 
 Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.

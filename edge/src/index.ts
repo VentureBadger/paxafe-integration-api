@@ -94,7 +94,8 @@ export async function capture(req: Request, env: Env): Promise<Response> {
   const provider = url.pathname.match(/^\/api\/webhook\/([a-z]+)$/)?.[1];
   if (req.method !== "POST" || !provider) return fail(404, "not_found", "POST /api/webhook/{provider}");
 
-  const key = req.headers.get("x-api-key") ?? "";
+  const header = req.headers.get("x-api-key") ?? "";
+  const key = header.trim();
   let scope: string[] | undefined;
   if (key) scope = scopeFor(env, await sha256Hex(key));
   if (!scope) return fail(401, "unauthorized", "Missing or invalid X-API-Key");
