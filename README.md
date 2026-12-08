@@ -5,7 +5,7 @@ Receives tracker webhooks, validates them, converts them to PAXAFE sensor and lo
 The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so the Tive integration is the first adapter behind a shared pipeline: adding a vendor means adding an adapter, not changing the pipeline.
 
 - Stack: Python 3.12, FastAPI on Vercel, Postgres on Supabase, psycopg 3 with plain SQL, fastjsonschema, pytest
-- Companion app: [`tive-mock-sender`](../tive-mock-sender), in TypeScript and Next.js
+- Companion app: [`tive-mock-sender`](https://github.com/VentureBadger/tive-mock-sender), in TypeScript and Next.js
 
 ## Live demo
 
@@ -56,9 +56,11 @@ curl -X POST localhost:3100/api/webhook/tive \
 
 ```bash
 uv run pytest tests/unit   # 167 tests, no database needed
-uv run pytest              # 240 tests: unit + integration against the paxafe_test database
+uv run pytest              # 238 tests: unit + integration against the paxafe_test database
 uv run ruff check && uv run ruff format --check && uv run mypy app
 ```
+
+The integration tests drop and re-create the `paxafe_test` schema, so run one suite at a time against it, or point `TEST_DATABASE_URL` at a database of your own.
 
 | Suite | Covers |
 |---|---|
@@ -66,6 +68,8 @@ uv run ruff check && uv run ruff format --check && uv run mypy app
 | `unit/test_tive_edge_cases.py` | Timestamps (s/ms/µs, UTC fallback, missing offsets, impossible dates), sentinels, ranges, values the database could not store, coordinates, accuracy, IMEI, shipment |
 | `unit/test_adapter_conformance.py` | What every adapter must satisfy: contract-valid records, own provider and type, status consistent with output, never throws, deterministic |
 | `unit/test_numbers.py` | Rounding, numeric coercion |
+| `unit/test_signature.py` | `X-Tive-Signature` parsing and HMAC checks, including rotated secrets |
+| `unit/test_uuid7.py` | UUIDv7 event ids |
 | `integration/test_ingest.py` | Real Postgres: samples replayed in order, exact replays, 5 concurrent identical deliveries, registry lookups, rename ordering, rollback, database-refused values recorded as 422 |
 | `integration/test_http.py` | The FastAPI app: every status code, body limits, provider scoping on writes and reads, a second adapter registered in a test, cursor pagination, one log line per request |
 | `integration/test_migrate.py` | The migration runner: racing runners, reruns, edited-migration detection, Supabase role grants revoked |
@@ -244,7 +248,7 @@ Run it locally (it simulates the queue):
 cd edge && npm install
 cp .dev.vars.example .dev.vars   # allows pxf_local_dev_key, points at localhost:3100
 npm run dev                      # http://localhost:8787, forwards to API_URL from .dev.vars
-npm test                         # 34 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
+npm test                         # 31 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
 ```
 
 Deploy: set `vars.API_URL` in `wrangler.jsonc` to the deployed API (it points at this project's Vercel deployment today), then `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
