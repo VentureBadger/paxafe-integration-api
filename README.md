@@ -32,7 +32,7 @@ flowchart LR
 
 | | |
 |---|---|
-| API | https://tive-mock-sender-blh2.vercel.app (health: `/api/health`) |
+| API | https://paxafe-integration.vercel.app (health: `/api/health`) |
 | Edge Worker | https://paxafe-edge.fancy-waterfall-1cf3.workers.dev |
 | Mock sender | https://tive-mock-sender-eight.vercel.app (password shared separately) |
 | Test API key | shared separately; scoped to Tive |
@@ -272,7 +272,7 @@ npm run dev                      # http://localhost:8787, forwards to API_URL fr
 npm test                         # 31 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
 ```
 
-Deploy: set `vars.API_URL` in `wrangler.jsonc` to the deployed API (it points at this project's Vercel deployment today), then `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
+Deploy: set `vars.API_URL` in `wrangler.jsonc` to the deployed API, then `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
 
 ### Accept what we can, report everything, never lose data
 
