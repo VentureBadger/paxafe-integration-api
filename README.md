@@ -10,17 +10,17 @@ The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so
 ## Design at a glance
 
 ```mermaid
-flowchart LR
-    Tive[Tive webhook] --> Edge[Edge Worker<br/>Cloudflare]
-    Sender[Mock sender<br/>Next.js] --> API
-    Edge --> Queue[(Queue<br/>retries, then dead-letter)]
-    Queue --> API
-    Edge -. queue down .-> API
+flowchart TB
+    Tive[Tive webhook] --> Edge[Edge Worker · Cloudflare]
+    Edge --> Queue[(Queue: retries, then dead-letter)]
+    Queue --> Auth
+    Edge -. queue down .-> Auth
+    Sender[Mock sender · Next.js] --> Auth
     subgraph API[Ingest API · FastAPI on Vercel]
-        Auth[Key, scope,<br/>signature checks] --> Adapter[Tive adapter<br/>raw to PAXAFE records]
-        Adapter --> Contract[PAXAFE schema check]
+        direction LR
+        Auth[Key, scope, signature checks] --> Adapter[Tive adapter: raw to PAXAFE records] --> Contract[PAXAFE schema check]
     end
-    Contract --> DB[(Postgres · Supabase<br/>raw event + sensor and<br/>location readings)]
+    Contract --> DB[(Postgres · Supabase: raw event + sensor and location readings)]
 ```
 
 - Every delivery is stored as a raw event first, so any payload can be reprocessed after a mapping fix.
