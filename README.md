@@ -7,6 +7,18 @@ The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so
 - Stack: Python 3.12, FastAPI on Vercel, Postgres on Supabase, psycopg 3 with plain SQL, fastjsonschema, pytest
 - Companion app: [`tive-mock-sender`](https://github.com/VentureBadger/tive-mock-sender), in TypeScript and Next.js
 
+## Start here
+
+A 10-minute review path:
+
+1. [Design at a glance](#design-at-a-glance): the diagram and the four decisions everything else follows from.
+2. [Live demo](#live-demo): log in to the mock sender and send a sample. Each send goes through the edge queue; open "stored in the database" to see the raw Tive payload next to the PAXAFE records written.
+3. [Tive field mapping](#tive-field-mapping) and [How each provided sample is handled](#how-each-provided-sample-is-handled): the transformation, and the result for each of the 13 samples.
+4. [Webhook response](#webhook-response): status codes, and which ones a sender should retry.
+5. [Assumptions](#assumptions) and [What I'd add next](#what-id-add-next).
+
+The code to read first is `app/providers/tive.py` (the Tive to PAXAFE transform) and `app/ingest.py` (the shared pipeline). To run it, see [Quick start](#quick-start-local).
+
 ## Design at a glance
 
 ```mermaid
