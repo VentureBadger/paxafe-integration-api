@@ -7,6 +7,27 @@ The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so
 - Stack: Python 3.12, FastAPI on Vercel, Postgres on Supabase, psycopg 3 with plain SQL, fastjsonschema, pytest
 - Companion app: [`tive-mock-sender`](https://github.com/VentureBadger/tive-mock-sender), in TypeScript and Next.js
 
+## Design at a glance
+
+```mermaid
+flowchart LR
+    Tive[Tive webhook] --> Edge[Edge Worker<br/>Cloudflare]
+    Sender[Mock sender<br/>Next.js] --> API
+    Edge --> Queue[(Queue<br/>retries, then dead-letter)]
+    Queue --> API
+    Edge -. queue down .-> API
+    subgraph API[Ingest API · FastAPI on Vercel]
+        Auth[Key, scope,<br/>signature checks] --> Adapter[Tive adapter<br/>raw to PAXAFE records]
+        Adapter --> Contract[PAXAFE schema check]
+    end
+    Contract --> DB[(Postgres · Supabase<br/>raw event + sensor and<br/>location readings)]
+```
+
+- Every delivery is stored as a raw event first, so any payload can be reprocessed after a mapping fix.
+- Readings are first-write-wins per device and timestamp, so retries and duplicates are harmless.
+- Tive goes through the edge queue, which answers 202 at once and survives a database outage; other senders call the API directly and get the exact result.
+- A new vendor is one adapter file; the pipeline does not change.
+
 ## Live demo
 
 | | |
