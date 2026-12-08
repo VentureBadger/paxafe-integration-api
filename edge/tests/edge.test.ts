@@ -190,27 +190,6 @@ describe("deliver", () => {
     expect([m.ack.mock.calls.length, m.retry.mock.calls.length, e.deadLetter.mock.calls.length]).toEqual([1, 0, 1]);
   });
 
-  it("retries a batch when any item asked to be retried", async () => {
-    api(207, {}, { summary: { accepted: 1, error: 1 }, results: [{ status: "accepted" }, { status: "error", retry: true }] });
-    const m = message();
-    await deliver(m, env().env);
-    expect(m.retry).toHaveBeenCalled();
-  });
-
-  it("retries a batch whose answer cannot be read", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>oops</html>", { status: 207 })));
-    const m = message();
-    await deliver(m, env().env);
-    expect(m.retry).toHaveBeenCalled();
-  });
-
-  it("acks a batch where every item is final", async () => {
-    api(207, {}, { results: [{ status: "accepted" }, { status: "rejected" }] });
-    const m = message();
-    await deliver(m, env().env);
-    expect(m.ack).toHaveBeenCalled();
-  });
-
   it("retries with backoff when the API is unreachable", async () => {
     noJitter();
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("fetch failed"))));

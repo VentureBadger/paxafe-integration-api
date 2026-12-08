@@ -3,7 +3,6 @@ import math
 import re
 import time
 import uuid
-from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -22,7 +21,6 @@ from .providers import ADAPTERS, ProviderAdapter, adapter_for_slug
 from .signature import tive_secrets, valid_tive_signature
 
 MAX_BODY_BYTES = 256 * 1024
-MAX_BATCH_SIZE = 100
 MAX_JSON_DEPTH = 32
 REQUEST_ID = re.compile(r"[\w.-]{1,100}", re.ASCII)
 JSON_CONTENT_TYPE = re.compile(r"application/(.+\+)?json\b", re.IGNORECASE)
@@ -255,7 +253,7 @@ def index() -> RedirectResponse:
     return RedirectResponse("/docs")
 
 
-@app.post("/api/webhook/{provider}", name="webhook", summary="Ingest one delivery, or a batch of up to 100")
+@app.post("/api/webhook/{provider}", name="webhook", summary="Ingest one delivery")
 def webhook(
     request: Request, client: Client, adapter: Adapter, body: Annotated[bytes, Depends(json_body)], conn: DB
 ) -> JSONResponse:
@@ -265,41 +263,16 @@ def webhook(
     if error:
         raise rejected_body(conn, adapter, body, ctx, fields, "invalid_json", error)
 
-    if not isinstance(value, list):
-        result = ingest_payload(conn, adapter, value, ctx)
-        issue_codes: list[str] = []
-        for issue in result.issues:
-            if issue.code not in issue_codes:
-                issue_codes.append(issue.code)
-        fields["event_id"] = result.event_id
-        fields["ingest_status"] = result.status
-        fields["stored"] = result.status in ("accepted", "partial")
-        fields["issue_codes"] = issue_codes
-        return JSONResponse(result.to_dict(), http_status_for(result.status))
-
-    if not 1 <= len(value) <= MAX_BATCH_SIZE:
-        message = f"A batch must contain 1-{MAX_BATCH_SIZE} payloads"
-        raise rejected_body(conn, adapter, body, ctx, fields, "invalid_batch", message)
-    results = []
-    for i, item in enumerate(value):
-        item_ctx = IngestContext(f"{ctx.request_id}:{i}", client.id)
-        try:
-            results.append(ingest_payload(conn, adapter, item, item_ctx).to_dict())
-        except Exception as err:
-            log("error", "batch item failed", request_id=item_ctx.request_id, **error_fields(err))
-            failed = {
-                "request_id": item_ctx.request_id,
-                "status": "error",
-                "error": "service_unavailable",
-                "retry": True,
-            }
-            results.append(failed)
-
-    summary = Counter(r["status"] for r in results)
-    fields["batch"] = len(results)
-    fields["summary"] = summary
-    batch = {"request_id": ctx.request_id, "count": len(results), "summary": summary, "results": results}
-    return JSONResponse(batch, 207)
+    result = ingest_payload(conn, adapter, value, ctx)
+    issue_codes: list[str] = []
+    for issue in result.issues:
+        if issue.code not in issue_codes:
+            issue_codes.append(issue.code)
+    fields["event_id"] = result.event_id
+    fields["ingest_status"] = result.status
+    fields["stored"] = result.status in ("accepted", "partial")
+    fields["issue_codes"] = issue_codes
+    return JSONResponse(result.to_dict(), http_status_for(result.status))
 
 
 def parse_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:

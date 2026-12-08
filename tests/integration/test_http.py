@@ -126,22 +126,11 @@ class TestWebhook:
     def test_413_for_an_oversized_body(self, api):
         assert post(api, sample("GPS Location Shipment") | {"Padding": "x" * 300_000}).status_code == 413
 
-    def test_batch_has_independent_per_item_results(self, api):
-        res = post(api, [s["payload"] for s in SAMPLES])
-        assert res.status_code == 207
-        body = res.json()
-        assert (body["count"], body["summary"]) == (13, {"accepted": 9, "conflict": 3, "rejected": 1})
-        assert [r["request_id"] for r in body["results"][:2]] == [f"{body['request_id']}:0", f"{body['request_id']}:1"]
-
-    def test_400_for_an_empty_or_oversized_batch(self, api):
-        assert post(api, []).status_code == 400
-        assert post(api, [sample("Minimal Data Payload")] * 101).status_code == 400
-
-    def test_a_rejected_batch_is_recorded(self, api, conn):
-        res = post(api, [])
-        assert (res.status_code, res.json()["error"]) == (400, "invalid_batch")
-        event = conn.execute("select raw_body, status from ingest_events where id = %s", [res.json()["event_id"]])
-        assert event.fetchone() == {"raw_body": "[]", "status": "rejected"}
+    def test_an_array_body_is_rejected_and_recorded(self, api, conn):
+        res = post(api, [sample("Minimal Data Payload")])
+        assert res.status_code == 422
+        event = conn.execute("select status from ingest_events where id = %s", [res.json()["event_id"]])
+        assert event.fetchone() == {"status": "rejected"}
 
     def test_400_for_a_body_that_is_not_utf8_and_the_body_is_kept(self, api, conn):
         first = post(api, b'{"DeviceName": "DEV\xff"}')

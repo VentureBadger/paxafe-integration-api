@@ -17,8 +17,6 @@ export interface Delivery {
 interface Outcome {
   status?: string;
   error?: string;
-  summary?: Record<string, number>;
-  results?: { retry?: boolean }[];
 }
 
 const PROVIDERS = new Set(["tive"]);
@@ -143,12 +141,7 @@ async function deliverDirectly(env: Env, d: Outbound): Promise<Response> {
   }
 }
 
-function isRetryable(status: number, outcome: Outcome | null) {
-  if (status === 207) {
-    const results = outcome?.results;
-    if (!results) return true;
-    return results.some((r) => r.retry);
-  }
+function isRetryable(status: number) {
   return status >= 500 || [408, 429].includes(status);
 }
 
@@ -170,8 +163,7 @@ export function retryDelay(attempts: number, retryAfter: string | null) {
 
 function outcomeLabel(outcome: Outcome | null) {
   if (outcome?.status) return outcome.status;
-  if (outcome?.error) return outcome.error;
-  return outcome?.summary;
+  return outcome?.error;
 }
 
 export async function deliver(message: Message<Delivery>, env: Env): Promise<void> {
@@ -191,7 +183,7 @@ export async function deliver(message: Message<Delivery>, env: Env): Promise<voi
     log("error", "api refused the key or signature, moved to the dead-letter queue", result);
     await env.DEAD_LETTERS.send(d, { contentType: "v8" });
     message.ack();
-  } else if (isRetryable(res.status, outcome)) {
+  } else if (isRetryable(res.status)) {
     log("warn", "api failed, will retry", result);
     message.retry({ delaySeconds: retryDelay(message.attempts, res.headers.get("retry-after")) });
   } else {
