@@ -11,8 +11,9 @@ The exercise asks for Tive. PAXAFE's own `provider` enum lists eight vendors, so
 
 | | |
 |---|---|
-| API | `https://<api>.vercel.app` (health: `/api/health`) |
-| Mock sender | `https://<sender>.vercel.app` (password shared separately) |
+| API | https://tive-mock-sender-blh2.vercel.app (health: `/api/health`) |
+| Edge Worker | https://paxafe-edge.fancy-waterfall-1cf3.workers.dev |
+| Mock sender | https://tive-mock-sender-eight.vercel.app (password shared separately) |
 | Test API key | shared separately; scoped to Tive |
 
 ## Quick start (local)
@@ -41,6 +42,8 @@ curl -X POST localhost:3100/api/webhook/tive \
 | Path | What |
 |---|---|
 | `app/main.py` | FastAPI routes, auth and body dependencies, the access-log middleware |
+| `app/auth.py`, `app/signature.py` | API key lookup and provider scope; Tive signature checks |
+| `app/db.py`, `app/log.py` | Connection pool and query helpers; JSON logging |
 | `app/ingest.py` | The shared pipeline: contract check, first-write-wins upserts, the event row |
 | `app/providers/` | `tive.py` (a pure transform), the adapter interface in `base.py` and the registry in `__init__.py` |
 | `app/transform/` | Shared field helpers, rounding, the PAXAFE contract check |
@@ -245,7 +248,7 @@ npm run dev                      # http://localhost:8787, forwards to API_URL fr
 npm test                         # 34 tests: capture checks, key scope, streamed size cap, direct fallback, ack/retry decisions, backoff
 ```
 
-Deploy: `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
+Deploy: set `vars.API_URL` in `wrangler.jsonc` to the deployed API (it points at this project's Vercel deployment today), then `npx wrangler login`, `npx wrangler queues create paxafe-ingest`, `npx wrangler queues create paxafe-ingest-dlq`, `npx wrangler secret put EDGE_KEY_HASHES`, then `npm run deploy`.
 
 ### Accept what we can, report everything, never lose data
 
