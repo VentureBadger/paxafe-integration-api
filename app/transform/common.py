@@ -63,7 +63,13 @@ class IssueCollector:
         return any(i.severity == "error" and i.scope == scope for i in self.issues)
 
 
-def obj(parent: Json | None, key: str, scope: Scope, c: IssueCollector, path: str | None = None) -> Json | None:
+def field_path(within: str | None, key: str) -> str:
+    if within is None:
+        return key
+    return f"{within}.{key}"
+
+
+def obj(parent: Json | None, key: str, scope: Scope, c: IssueCollector, within: str | None = None) -> Json | None:
     if not parent:
         return None
     value = parent.get(key)
@@ -71,7 +77,7 @@ def obj(parent: Json | None, key: str, scope: Scope, c: IssueCollector, path: st
         return None
     if isinstance(value, dict):
         return value
-    path = path or key
+    path = field_path(within, key)
     c.warn(scope, "INVALID_TYPE", path, f"{path} should be an object; ignored", value)
     return None
 
@@ -85,10 +91,11 @@ def to_number(value: Any, path: str, scope: Scope, c: IssueCollector) -> Number 
     return r.value
 
 
-def num(parent: Json | None, key: str, scope: Scope, c: IssueCollector, path: str | None = None) -> Number | None:
+def num(parent: Json | None, key: str, scope: Scope, c: IssueCollector, within: str | None = None) -> Number | None:
     if not parent:
         return None
-    return to_number(parent.get(key), path or key, scope, c)
+    path = field_path(within, key)
+    return to_number(parent.get(key), path, scope, c)
 
 
 def string(parent: Json | None, key: str) -> str | None:
@@ -153,8 +160,8 @@ def temperature_c(block: Json | None, path: str, scope: Scope, c: IssueCollector
         return None
     celsius_path = f"{path}.Celsius"
     fahrenheit_path = f"{path}.Fahrenheit"
-    raw_c = num(block, "Celsius", scope, c, path=celsius_path)
-    raw_f = num(block, "Fahrenheit", scope, c, path=fahrenheit_path)
+    raw_c = num(block, "Celsius", scope, c, within=path)
+    raw_f = num(block, "Fahrenheit", scope, c, within=path)
     celsius = measurement(raw_c, TEMPERATURE_RANGE_C, celsius_path, scope, c)
 
     from_f = None

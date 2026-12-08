@@ -32,16 +32,15 @@ class ReprocessSummary:
     failed: list[str] = field(default_factory=list)
 
 
-def stale_condition(opts: ReprocessOptions) -> tuple[str, tuple | None]:
+def stale_condition() -> tuple[str, tuple]:
     cases = []
     versions = []
     for adapter in ADAPTERS:
         cases.append("when %s then %s")
         versions += [adapter.provider, adapter.transform_version]
 
-    clause = f"transform_version is distinct from (case provider {' '.join(cases)} end)"
-    if not opts.stale_only:
-        return clause, None
+    case = " ".join(cases)
+    clause = f"transform_version is distinct from (case provider {case} end)"
     return clause, tuple(versions)
 
 
@@ -49,9 +48,14 @@ def fetch_page(conn: Conn, opts: ReprocessOptions, after: dict | None, size: int
     after_key = None
     if after:
         after_key = (after["cursor"], after["id"])
+    stale_clause, versions = stale_condition()
+    stale_params: tuple | None = versions
+    if not opts.stale_only:
+        stale_params = None
+    providers = [a.provider for a in ADAPTERS]
     filters, params = where(
-        ("provider = any(%s)", [a.provider for a in ADAPTERS]),
-        stale_condition(opts),
+        ("provider = any(%s)", providers),
+        (stale_clause, stale_params),
         ("id = any(%s::uuid[])", opts.event_ids),
         ("(received_at, id) > (%s::timestamptz, %s::uuid)", after_key),
     )

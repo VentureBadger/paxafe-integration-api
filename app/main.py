@@ -38,8 +38,12 @@ class ApiError(Exception):
         self.status = status
         self.error = error
         self.message = message
-        self.extra = extra or {}
-        self.headers = headers or {}
+        if extra is None:
+            extra = {}
+        if headers is None:
+            headers = {}
+        self.extra = extra
+        self.headers = headers
 
 
 def problem(
@@ -159,7 +163,9 @@ async def json_body(request: Request, adapter: Adapter) -> bytes:
     if content_type and not JSON_CONTENT_TYPE.match(content_type):
         raise ApiError(415, "unsupported_media_type", "Content-Type must be application/json")
     too_large = ApiError(413, "payload_too_large", f"Body exceeds {MAX_BODY_BYTES} bytes")
-    declared = request.headers.get("content-length") or "0"
+    declared = request.headers.get("content-length", "")
+    if declared == "":
+        declared = "0"
     if not declared.isdigit():
         raise ApiError(400, "invalid_content_length", "Content-Length must be a number")
     if int(declared) > MAX_BODY_BYTES:

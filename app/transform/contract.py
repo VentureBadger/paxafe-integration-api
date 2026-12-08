@@ -9,10 +9,14 @@ from .numbers import is_safe_integer
 CONTRACTS = Path(__file__).parent.parent / "contracts"
 FORMATS = {"int64": lambda n: not isinstance(n, int | float) or is_safe_integer(n)}
 
-VALIDATORS = {
-    kind: fastjsonschema.compile(json.loads((CONTRACTS / f"px-{kind}-schema.json").read_text()), formats=FORMATS)
-    for kind in ("sensor", "location")
-}
+
+def load_validator(kind: str) -> Any:
+    path = CONTRACTS / f"px-{kind}-schema.json"
+    schema = json.loads(path.read_text())
+    return fastjsonschema.compile(schema, formats=FORMATS)
+
+
+VALIDATORS = {"sensor": load_validator("sensor"), "location": load_validator("location")}
 
 
 def contract_errors(kind: Literal["sensor", "location"], record: Any) -> list[str]:

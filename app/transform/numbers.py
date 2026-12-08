@@ -25,11 +25,16 @@ def round_half_away(value: float, dp: int) -> float:
 
 
 def round_or_none(value: float | None, dp: int) -> float | None:
-    return None if value is None else round_half_away(value, dp)
+    if value is None:
+        return None
+    return round_half_away(value, dp)
 
 
 def round_int(value: float | None) -> int | None:
-    return None if value is None else int(round_half_away(value, 0))
+    if value is None:
+        return None
+    rounded = round_half_away(value, 0)
+    return int(rounded)
 
 
 @dataclass(frozen=True)

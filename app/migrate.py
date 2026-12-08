@@ -48,7 +48,11 @@ def migrate(conn: Conn, migrations: list[Migration], log=lambda line: None) -> l
         log(f"applied {m.version}")
 
     known = {m.version for m in migrations}
-    unknown = [r["version"] for r in conn.execute("select version from schema_migrations") if r["version"] not in known]
+    rows = conn.execute("select version from schema_migrations").fetchall()
+    unknown = []
+    for row in rows:
+        if row["version"] not in known:
+            unknown.append(row["version"])
     if unknown:
         log(f"warning: database has migrations this checkout does not: {', '.join(unknown)}")
     return applied
@@ -56,4 +60,6 @@ def migrate(conn: Conn, migrations: list[Migration], log=lambda line: None) -> l
 
 def schema_version(conn: Conn) -> str | None:
     row = conn.execute("select max(version) as version from schema_migrations").fetchone()
-    return row["version"] if row else None
+    if row is None:
+        return None
+    return row["version"]

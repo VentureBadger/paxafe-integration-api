@@ -26,8 +26,13 @@ const MAX_RETRY_DELAY_S = 300;
 const REQUEST_ID = /^[\w.-]{1,100}$/;
 
 async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  let hex = "";
+  for (const b of new Uint8Array(digest)) {
+    hex += b.toString(16).padStart(2, "0");
+  }
+  return hex;
 }
 
 function log(level: "info" | "warn" | "error", msg: string, fields: Record<string, unknown>) {
@@ -48,7 +53,9 @@ function postToApi(env: Env, d: Outbound) {
 
 function scopeFor(env: Env, hash: string): string[] | undefined {
   for (const entry of env.EDGE_KEY_HASHES.split(",")) {
-    const [h, scope] = entry.split(":").map((s) => s.trim().toLowerCase());
+    const parts = entry.toLowerCase().split(":");
+    const h = parts[0].trim();
+    const scope = parts[1]?.trim();
     if (h !== hash) continue;
     if (scope === undefined) return [];
     const providers = scope.split("|").map((p) => p.trim());
@@ -187,7 +194,9 @@ export async function deliver(message: Message<Delivery>, env: Env): Promise<voi
     log("warn", "api failed, will retry", result);
     message.retry({ delaySeconds: retryDelay(message.attempts, res.headers.get("retry-after")) });
   } else {
-    log(res.status >= 400 ? "warn" : "info", "delivered", result);
+    let level: "info" | "warn" = "info";
+    if (res.status >= 400) level = "warn";
+    log(level, "delivered", result);
     message.ack();
   }
 }

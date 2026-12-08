@@ -64,7 +64,11 @@ def has_device_id(raw: Json) -> bool:
 
 
 def device_name_needing_imei_lookup(raw: Any) -> str | None:
-    return string(raw, "DeviceName") if isinstance(raw, dict) and not has_device_id(raw) else None
+    if not isinstance(raw, dict):
+        return None
+    if has_device_id(raw):
+        return None
+    return string(raw, "DeviceName")
 
 
 def resolve_imei(raw: Json, device_name: str | None, resolved_imei: str | None, c: IssueCollector) -> str | None:
@@ -161,11 +165,11 @@ def resolve_timestamp(raw: Json, now: int, c: IssueCollector) -> int | None:
 
 def endpoint(ship: Json | None, key: str, c: IssueCollector) -> ShipmentEndpoint | None:
     path = f"Shipment.{key}"
-    block = obj(ship, key, "location", c, path=path)
+    block = obj(ship, key, "location", c, within="Shipment")
     if not block:
         return None
-    latitude = num(block, "Latitude", "location", c, path=f"{path}.Latitude")
-    longitude = num(block, "Longitude", "location", c, path=f"{path}.Longitude")
+    latitude = num(block, "Latitude", "location", c, within=path)
+    longitude = num(block, "Longitude", "location", c, within=path)
     address = string(block, "FormattedAddress")
     return ShipmentEndpoint(latitude, longitude, address)
 
@@ -200,7 +204,7 @@ def accelerometer_of(raw: Json, c: IssueCollector) -> PxAccelerometer | None:
 
     def axis(key: str, rng: Range) -> float | None:
         path = f"Accelerometer.{key}"
-        value = num(block, key, "sensor", c, path=path)
+        value = num(block, key, "sensor", c, within="Accelerometer")
         value = measurement(value, rng, path, "sensor", c)
         return round_or_none(value, 3)
 
@@ -221,10 +225,10 @@ def sensor_of(raw: Json, device_id: str, imei: str, ts: int, c: IssueCollector) 
         c.warn("sensor", "MISSING_TEMPERATURE", "Temperature", "Temperature block missing; temperature is null")
 
     humidity_block = obj(raw, "Humidity", "sensor", c)
-    humidity = num(humidity_block, "Percentage", "sensor", c, path="Humidity.Percentage")
+    humidity = num(humidity_block, "Percentage", "sensor", c, within="Humidity")
 
     light_block = obj(raw, "Light", "sensor", c)
-    lux = num(light_block, "Lux", "sensor", c, path="Light.Lux")
+    lux = num(light_block, "Lux", "sensor", c, within="Light")
 
     temperature = temperature_c(temperature_block, "Temperature", "sensor", c)
     humidity = measurement(humidity, HUMIDITY_RANGE, "Humidity.Percentage", "sensor", c)
@@ -252,10 +256,10 @@ ACCURACY_UNITS = (("Meters", 1), ("Kilometers", 1000), ("Miles", 1609.344))
 
 
 def accuracy_meters(loc: Json, c: IssueCollector) -> int | None:
-    accuracy = obj(loc, "Accuracy", "location", c, path="Location.Accuracy")
+    accuracy = obj(loc, "Accuracy", "location", c, within="Location")
     for unit, meters_per_unit in ACCURACY_UNITS:
         path = f"Location.Accuracy.{unit}"
-        amount = num(accuracy, unit, "location", c, path=path)
+        amount = num(accuracy, unit, "location", c, within="Location.Accuracy")
         if amount is None:
             continue
         unit_max = ACCURACY_RANGE_M.max / meters_per_unit
@@ -284,8 +288,8 @@ def location_of(raw: Json, device_id: str, imei: str, ts: int, c: IssueCollector
     if not loc:
         c.error("location", "MISSING_LOCATION", "Location", "Location block missing; no location record produced")
         return None
-    lat = num(loc, "Latitude", "location", c, path="Location.Latitude")
-    lon = num(loc, "Longitude", "location", c, path="Location.Longitude")
+    lat = num(loc, "Latitude", "location", c, within="Location")
+    lon = num(loc, "Longitude", "location", c, within="Location")
     if not valid_coordinates(lat, lon, "Location", c):
         return None
     assert lat is not None and lon is not None
@@ -293,18 +297,17 @@ def location_of(raw: Json, device_id: str, imei: str, ts: int, c: IssueCollector
     accuracy = accuracy_meters(loc, c)
 
     battery_block = obj(raw, "Battery", "location", c)
-    battery = num(battery_block, "Percentage", "location", c, path="Battery.Percentage")
+    battery = num(battery_block, "Percentage", "location", c, within="Battery")
 
     cellular_block = obj(raw, "Cellular", "location", c)
-    dbm = num(cellular_block, "Dbm", "location", c, path="Cellular.Dbm")
+    dbm = num(cellular_block, "Dbm", "location", c, within="Cellular")
 
-    wifi_path = "Location.WifiAccessPointUsedCount"
-    wifi = num(loc, "WifiAccessPointUsedCount", "location", c, path=wifi_path)
+    wifi = num(loc, "WifiAccessPointUsedCount", "location", c, within="Location")
 
     source = location_source(loc, c)
     battery = in_range(battery, BATTERY_RANGE, "Battery.Percentage", "location", c)
     dbm = in_range(dbm, CELLULAR_DBM_RANGE, "Cellular.Dbm", "location", c)
-    wifi = in_range(wifi, WIFI_COUNT_RANGE, wifi_path, "location", c)
+    wifi = in_range(wifi, WIFI_COUNT_RANGE, "Location.WifiAccessPointUsedCount", "location", c)
 
     return PxLocation(
         device_id=device_id,
@@ -361,13 +364,9 @@ def extras_of(raw: Json) -> Json:
 
 def transform_tive(raw: Any, ctx: AdapterContext) -> AdapterResult:
     c = IssueCollector()
-
-    def rejected(device: DeviceIdentity = NO_DEVICE) -> AdapterResult:
-        return AdapterResult("rejected", device, None, None, c.issues)
-
     if not isinstance(raw, dict):
         c.error("payload", "INVALID_PAYLOAD", "$", "Payload must be a JSON object")
-        return rejected()
+        return AdapterResult("rejected", NO_DEVICE, None, None, c.issues)
 
     device_name = string(raw, "DeviceName")
     if not device_name:
@@ -387,7 +386,7 @@ def transform_tive(raw: Any, ctx: AdapterContext) -> AdapterResult:
         account_id=account_id,
     )
     if not device_name or not imei or ts is None or c.has_error("payload"):
-        return rejected(device)
+        return AdapterResult("rejected", device, None, None, c.issues)
 
     sensor = sensor_of(raw, device_name, imei, ts, c)
     location = location_of(raw, device_name, imei, ts, c)
@@ -398,7 +397,9 @@ def transform_tive(raw: Any, ctx: AdapterContext) -> AdapterResult:
 
     reading = NormalizedReading(ts, sensor, location, probe, extras_of(raw))
     shipment = shipment_of(raw, imei, c)
-    status: Literal["accepted", "partial"] = "accepted" if location else "partial"
+    status: Literal["accepted", "partial"] = "partial"
+    if location:
+        status = "accepted"
     return AdapterResult(status, device, shipment, reading, c.issues)
 
 
